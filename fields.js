@@ -71,8 +71,11 @@ export function normalizeField(raw) {
 }
 
 /**
- * Normalize the whole configured field list: valid entries kept in order,
- * duplicates by name dropped (first wins), the rest reported.
+ * Normalize the whole configured field list: valid entries kept in order.
+ * Several entries MAY share one name — their values stack at merge time
+ * (deep merge, later entries winning key conflicts), so two
+ * `vllm_xargs` entries `{"abliterate": 1}` and `{"test": 1}` ship as one
+ * `"vllm_xargs": {"abliterate": 1, "test": 1}`.
  * @param {unknown} raw - the `fields` config value.
  * @returns {{ fields: FieldSpec[], problems: string[] }}
  */
@@ -80,7 +83,6 @@ export function normalizeFields(raw) {
   const list = Array.isArray(raw) ? raw : []
   const fields = []
   const problems = []
-  const seen = new Set()
   if (list.length > FIELDS_MAX) problems.push(`at most ${FIELDS_MAX} fields are kept; the rest were dropped`)
   for (const entry of list.slice(0, FIELDS_MAX)) {
     const result = normalizeField(entry)
@@ -88,14 +90,35 @@ export function normalizeFields(raw) {
       problems.push(result.error)
       continue
     }
-    if (seen.has(result.field.name)) {
-      problems.push(`duplicate field "${result.field.name}" dropped`)
-      continue
-    }
-    seen.add(result.field.name)
     fields.push(result.field)
   }
   return { fields, problems }
+}
+
+/**
+ * Whether a JSON value is a plain object (mergeable), not an array or null.
+ */
+function isPlainObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+/**
+ * Stack two JSON values of the SAME field name: plain objects merge
+ * recursively (a conflicting key takes the later value); any other
+ * combination replaces the accumulated value with the later one.
+ * @param {unknown} earlier - the accumulated value.
+ * @param {unknown} later - the next entry's value.
+ * @returns {unknown} the stacked value.
+ */
+export function mergeJsonValues(earlier, later) {
+  if (isPlainObject(earlier) && isPlainObject(later)) {
+    const out = { ...earlier }
+    for (const [key, value] of Object.entries(later)) {
+      out[key] = Object.hasOwn(out, key) ? mergeJsonValues(out[key], value) : value
+    }
+    return out
+  }
+  return later
 }
 
 /**
@@ -164,32 +187,33 @@ export function isCompletionsUrl(rawUrl, endpoints, ownOrigin) {
 /**
  * Compute the fields to inject into one request body.
  *
- * Selection: the effective per-chat set — a pinned list restricts it, and no
- * pin means every configured field (the "always pass it" default). Model
- * targeting then filters per request; a field whose name already exists in
- * the body is skipped rather than overriding request semantics.
+ * `allowed` is the effective per-chat set of field NAMES (already resolved
+ * from the pin; undefined or empty means the default — everything off).
+ * Model targeting then filters per request; several allowed entries sharing
+ * one name STACK: their values deep-merge (later entries winning key
+ * conflicts; a non-object value replaces the accumulated one). A field whose
+ * name already exists in the body is skipped rather than overriding request
+ * semantics.
  * @param {object} options
  * @param {FieldSpec[]} options.fields - normalized configured fields.
- * @param {string[]|undefined} options.selection - pinned field names, or
- * undefined for the all-on default.
+ * @param {Iterable<string> | undefined} options.allowed - enabled field
+ * names, or undefined for the all-off default.
  * @param {string} options.model - the request body's `model`.
  * @param {Record<string, unknown>} options.body - the parsed request body.
  * @returns {{ merged: Record<string, unknown> | undefined, injected: string[], skipped: { name: string, reason: string }[] }}
- * `merged` is undefined when nothing changed.
+ * `merged` is undefined when nothing changed; `injected` lists DISTINCT
+ * names in first-seen order.
  */
-export function mergeFieldsIntoBody({ fields, selection, model, body }) {
+export function mergeFieldsIntoBody({ fields, allowed, model, body }) {
   if (body === null || typeof body !== 'object' || Array.isArray(body)) {
     return { merged: undefined, injected: [], skipped: [] }
   }
-  const selected = selection === undefined
-    ? fields.map((field) => field.name)
-    : selection
-  const allowed = new Set(selected)
+  const enabled = allowed === undefined ? new Set() : new Set(allowed)
   const additions = {}
   const injected = []
   const skipped = []
   for (const field of fields) {
-    if (!allowed.has(field.name)) continue
+    if (!enabled.has(field.name)) continue
     if (!fieldMatchesModel(field, model)) {
       skipped.push({ name: field.name, reason: 'model not targeted' })
       continue
@@ -198,8 +222,10 @@ export function mergeFieldsIntoBody({ fields, selection, model, body }) {
       skipped.push({ name: field.name, reason: 'key already in the request body' })
       continue
     }
-    additions[field.name] = field.value
-    injected.push(field.name)
+    additions[field.name] = Object.hasOwn(additions, field.name)
+      ? mergeJsonValues(additions[field.name], field.value)
+      : field.value
+    if (!injected.includes(field.name)) injected.push(field.name)
   }
   if (injected.length === 0) return { merged: undefined, injected, skipped }
   return { merged: { ...body, ...additions }, injected, skipped }

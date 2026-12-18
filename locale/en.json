@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Additional fields",
-    "description": "Adds extra top-level JSON fields to outgoing LLM chat/completions request bodies — for example a vLLM \"vllm_xargs\" object. Fields are managed on a Settings page (name, JSON value, optional model-id targeting, optional endpoint substrings) and stored in the plugin's Config. A per-chat toggle lives in the composer's model menu: every configured field shows as a check row, and the selection is recorded through the /fields command, so it survives restarts, resume, and fork-safe session logs. The Host rewrites only matching POST requests outside the harness origin; headers, authorization, and the response path are untouched, and a field never overrides a key the request body already owns. No pin means every matching field is on — the \"always pass it\" default.",
+    "description": "Adds extra top-level JSON fields to outgoing LLM chat/completions request bodies — for example a vLLM \"vllm_xargs\" object. Fields are managed on a Settings page (name, JSON value, optional model-id targeting, optional endpoint substrings) and stored in the plugin's Config; several entries sharing one name stack into a single deep-merged value. Fields are OFF by default: a per-chat toggle in the composer's model menu lists every configured field as a check row, and the selection is recorded through the /fields command, so it survives restarts, resume, and fork-safe session logs. The Host rewrites only matching POST requests outside the harness origin; headers, authorization, and the response path are untouched, and a field never overrides a key the request body already owns.",
     "detail": "docs/DETAIL.md"
   }
 }

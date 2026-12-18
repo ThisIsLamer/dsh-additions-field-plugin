@@ -22,12 +22,14 @@ Three cooperating halves, one storage:
   any rewrite error leaves the request exactly as it was. Disposal restores
   the previous `fetch`.
 - **Per-chat selection** — `/fields` (and the composer's model-menu item,
-  which sends the same command) pins the deviation from the default. The
+  which sends the same command) pins what is ON. Fields are OFF by default:
+  nothing is sent to any provider until the chat enables them. The
   stock command executor records `command/run` in the session log before
   the handler runs; a projection folds those events, so the pin survives
   restarts, resume, and compaction, and a fork starts from the default. No
-  pin (or `/fields on`) means every matching field is on; `/fields off`
-  turns everything off; `/fields a,b` pins exactly those names. A subagent
+  pin means everything off; `/fields on` (or `all`) pins the `all` token —
+  every configured field, including fields configured later; `/fields off`
+  pins `[]`; `/fields a,b` pins exactly those names. A subagent
   without its own pin inherits its root chat's pin.
 
 ```
@@ -48,15 +50,21 @@ Settings page ──→ Config (fields, endpoints) ─────────�
 | `endpoints` (global) | Optional URL substrings narrowing the rewrite (e.g. `my-llm.example.com`); empty matches any completions endpoint outside the harness origin. |
 
 Limits: at most 32 fields, 32 model patterns per field, 200 chars per
-pattern. Duplicates by name are dropped (first wins); invalid entries are
-reported and skipped, never saved.
+pattern. Invalid entries are reported and skipped, never saved. Several
+entries MAY share one name — at merge time their values STACK: plain
+objects deep-merge recursively (a conflicting key takes the later entry's
+value), and any non-object value replaces the accumulated one. Two
+`vllm_xargs` entries `{"abliterate": 1}` and `{"test": 1}` ship as one
+`"vllm_xargs": {"abliterate": 1, "test": 1}`. The model menu shows one row
+per distinct name, toggling all of its entries together.
 
 ## Command
 
-`/fields` — status. `/fields on` (or `all`) — every field, the default.
-`/fields off` — none. `/fields name1,name2` — exactly those. Unknown names
-are rejected with an error and never destroy an existing pin. The result
-text follows the harness UI locale (English fallback).
+`/fields` — status. `/fields on` (or `all`) — every field, including
+fields configured later (the `all` token). `/fields off` — none. `/fields
+name1,name2` — exactly those. Unknown names are rejected with an error and
+never destroy an existing pin. The result text follows the harness UI
+locale (English fallback).
 
 ## What the tap does not touch
 
@@ -64,8 +72,8 @@ text follows the harness UI locale (English fallback).
 - Any non-POST request, any non-completions path, any non-JSON body.
 - Streaming: only the request body is rewritten; the response is consumed
   by the adapter exactly as before.
-- Requests without a driving agent (background calls) take the default
-  selection — every matching field.
+- Requests without a driving agent (background calls) stay at the default —
+  fields off.
 
 ## Security notes
 
@@ -77,5 +85,5 @@ text follows the harness UI locale (English fallback).
 
 Host entry `index.js` (fetch tap, command, projection), pure modules
 `fields.js` and `projection.js`, browser module `client.js` (Settings page,
-Plugins row page, model-menu cell). Tests: `node --test test/` (37 tests;
+Plugins row page, model-menu cell). Tests: `node --test test/` (47 tests;
 no network, no harness required).

@@ -44,18 +44,18 @@ window.__ModuleLoader__.load({
       en: {
         sectionLabel: 'Additional fields',
         summary: '{count} field(s)',
-        hint: 'Extra top-level JSON fields the Host adds to outgoing LLM chat/completions request bodies (for example a vLLM "vllm_xargs" object). Toggle them per chat from the model menu in the composer.',
+        hint: 'Extra top-level JSON fields the Host adds to outgoing LLM chat/completions request bodies (for example a vLLM "vllm_xargs" object). They are OFF by default; enable them per chat from the model menu in the composer. Several fields sharing one name stack into a single JSON object.',
         fieldName: 'Field name',
         fieldValue: 'JSON value',
         fieldModels: 'Models (optional)',
         valueHint: 'Shipped verbatim as the value under the field name, e.g. {"abliterate": 1}',
         modelsHint: 'Comma-separated substrings matched against the model id; empty targets every model',
+        stackingHint: 'Entries with the same name stack: their JSON objects deep-merge into one',
         addField: 'Add field',
         removeField: 'Remove field',
         nameEmpty: 'the name is empty',
         nameInvalid: 'letters, digits, "_", ".", "-"; starts with a letter or "_"',
         nameReserved: 'the request body already owns this key',
-        nameDuplicate: 'another field uses this name',
         valueInvalid: 'not valid JSON',
         endpointsLabel: 'Endpoints (optional)',
         endpointsHint: 'Comma-separated URL substrings narrowing the rewrite, e.g. my-llm.example.com; empty matches any completions endpoint',
@@ -68,7 +68,8 @@ window.__ModuleLoader__.load({
         label: 'Additional fields',
         all: 'All',
         off: 'Off',
-        allDetail: 'Default: every configured field',
+        allDetail: 'Every configured field, including later ones',
+        offDetail: 'Default: off until enabled',
         anyModel: 'every model',
         modelsDetail: 'models: {models}',
         failed: 'Could not change the additional fields setting. Try again: {message}',
@@ -76,18 +77,18 @@ window.__ModuleLoader__.load({
       ru: {
         sectionLabel: 'Дополнительные поля',
         summary: 'полей: {count}',
-        hint: 'Дополнительные top-level JSON-поля, которые Host добавляет в исходящие тела запросов LLM к chat/completions (например, объект "vllm_xargs" для vLLM). Для каждого чата их можно включать/выключать в меню модели в композере.',
+        hint: 'Дополнительные top-level JSON-поля, которые Host добавляет в исходящие тела запросов LLM к chat/completions (например, объект "vllm_xargs" для vLLM). По умолчанию они ВЫКЛЮЧЕНЫ; включайте их на чат в меню модели в композере. Несколько полей с одним именем стакаются в один JSON-объект.',
         fieldName: 'Имя поля',
         fieldValue: 'JSON-значение',
         fieldModels: 'Модели (необязательно)',
         valueHint: 'Передаётся как есть под этим именем, например {"abliterate": 1}',
         modelsHint: 'Подстроки через запятую для сравнения с id модели; пусто — все модели',
+        stackingHint: 'Записи с одним именем стакаются: их JSON-объекты мержатся в один',
         addField: 'Добавить поле',
         removeField: 'Удалить поле',
         nameEmpty: 'имя пустое',
         nameInvalid: 'буквы, цифры, "_", ".", "-"; начинается с буквы или "_"',
         nameReserved: 'такой ключ уже есть в теле запроса',
-        nameDuplicate: 'другое поле уже использует это имя',
         valueInvalid: 'не является корректным JSON',
         endpointsLabel: 'Эндпоинты (необязательно)',
         endpointsHint: 'Подстроки URL через запятую, сужающие перезапись, например my-llm.example.com; пусто — любой completions-эндпоинт',
@@ -100,7 +101,8 @@ window.__ModuleLoader__.load({
         label: 'Дополнительные поля',
         all: 'Все',
         off: 'Выключены',
-        allDetail: 'По умолчанию: все настроенные поля',
+        allDetail: 'Все настроенные поля, включая добавленные позже',
+        offDetail: 'По умолчанию: выключены, пока не включите',
         anyModel: 'все модели',
         modelsDetail: 'модели: {models}',
         failed: 'Не удалось изменить настройку дополнительных полей. Попробуйте ещё раз: {message}',
@@ -205,16 +207,14 @@ window.__ModuleLoader__.load({
     /**
      * @param {object} entry - one draft entry `{ name, value, models }`
      *   (value/models are raw text).
-     * @param {string[]} takenNames - names other drafts already use.
      * @returns {{ nameError?: string, valueError?: string }}
      */
-    const draftErrorsOf = (entry, takenNames) => {
+    const draftErrorsOf = (entry) => {
       const out = {}
       const name = entry.name.trim()
       if (name === '') out.nameError = 'nameEmpty'
       else if (name.length > NAME_MAX || !NAME_PATTERN.test(name)) out.nameError = 'nameInvalid'
       else if (RESERVED_BODY_KEYS.has(name)) out.nameError = 'nameReserved'
-      else if (takenNames.includes(name)) out.nameError = 'nameDuplicate'
       if (entry.value.trim() === '') out.valueError = 'valueInvalid'
       else {
         try { JSON.parse(entry.value) } catch { out.valueError = 'valueInvalid' }
@@ -304,12 +304,8 @@ window.__ModuleLoader__.load({
       }
 
       // Live validation: every row must be error-free before Save enables.
-      const takenNames = []
-      const rowErrors = fields.map((entry) => {
-        const errors = draftErrorsOf(entry, takenNames)
-        if (errors.nameError === undefined) takenNames.push(entry.name.trim())
-        return errors
-      })
+      // Same names are allowed — their values stack at merge time.
+      const rowErrors = fields.map((entry) => draftErrorsOf(entry))
       const valid = rowErrors.every((errors) => errors.nameError === undefined && errors.valueError === undefined)
       const dirty = draft !== undefined && (
         JSON.stringify(fields) !== JSON.stringify(storedFields.map((entry) => ({
@@ -422,6 +418,9 @@ window.__ModuleLoader__.load({
             disabled: !writable || pending,
             onClick: () => editFields([...fields, { name: '', value: '', models: '' }]),
           }, h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: '6px' } }, h(PlusIcon), props.t('addField'))),
+          fields.length > 1
+            ? h('p', { className: 'dsh-af-hint' }, props.t('stackingHint'))
+            : null,
           h('div', { className: 'dsh-af-field' },
             h('label', { className: 'dsh-af-field-label' }, props.t('endpointsLabel')),
             h('input', {
@@ -494,7 +493,11 @@ window.__ModuleLoader__.load({
       const t = props.t
       const disabled = pending || props.locked === true
       const selected = Array.isArray(view.selected) ? view.selected : undefined
-      const isOn = (name) => (selected === undefined ? true : selected.includes(name))
+      // Fields are OFF by default: only a pin turns them on, and the `all`
+      // token (or a pin covering every name) means everything on.
+      const isOn = (name) => selected !== undefined && (selected.includes('all') || selected.includes(name))
+      const onCount = available.filter((field) => isOn(field.name)).length
+      const coversAll = selected !== undefined && (selected.includes('all') || onCount === available.length)
 
       const run = (arg) => {
         setPending(true)
@@ -505,8 +508,7 @@ window.__ModuleLoader__.load({
         }).finally(() => { setPending(false) })
       }
 
-      const onCount = available.filter((field) => isOn(field.name)).length
-      const summary = selected === undefined || onCount === available.length
+      const summary = coversAll
         ? t('all')
         : onCount === 0 ? t('off') : available.filter((field) => isOn(field.name)).map((field) => field.name).sort().join(', ')
 
@@ -540,8 +542,8 @@ window.__ModuleLoader__.load({
       }
 
       const rows = []
-      rows.push({ key: 'all', label: t('all'), detail: t('allDetail'), state: onCount === available.length ? 'on' : onCount === 0 ? 'off' : 'mixed', toggle: () => run('on') })
-      rows.push({ key: 'off', label: t('off'), state: onCount === 0 ? 'on' : 'off', toggle: () => run('off') })
+      rows.push({ key: 'all', label: t('all'), detail: t('allDetail'), state: coversAll ? 'on' : onCount === 0 ? 'off' : 'mixed', toggle: () => run('on') })
+      rows.push({ key: 'off', label: t('off'), detail: t('offDetail'), state: onCount === 0 ? 'on' : 'off', toggle: () => run('off') })
       for (const field of available) {
         rows.push({
           key: field.name,

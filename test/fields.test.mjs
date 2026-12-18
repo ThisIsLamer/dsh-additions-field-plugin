@@ -2,7 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
   normalizeField, normalizeFields, fieldMatchesModel, normalizeEndpoints,
-  isCompletionsUrl, mergeFieldsIntoBody, RESERVED_BODY_KEYS,
+  isCompletionsUrl, mergeFieldsIntoBody, mergeJsonValues, RESERVED_BODY_KEYS,
 } from '../fields.js'
 
 test('normalizeField accepts a well-formed entry and parses its value', () => {
@@ -33,15 +33,25 @@ test('normalizeField trims model patterns and drops empties and duplicates', () 
   assert.deepEqual(result.field.models, ['a', 'b'])
 })
 
-test('normalizeFields keeps valid entries, drops duplicates, reports problems', () => {
+test('normalizeFields keeps every valid entry, including same-name entries', () => {
   const { fields, problems } = normalizeFields([
     { name: 'a', value: '1' },
     { name: 'a', value: '2' },
     { name: 'bad name', value: '3' },
     { name: 'b', value: '4' },
   ])
-  assert.deepEqual(fields.map((field) => field.name), ['a', 'b'])
-  assert.equal(problems.length, 2)
+  assert.deepEqual(fields.map((field) => field.name), ['a', 'a', 'b'])
+  assert.equal(problems.length, 1)
+})
+
+test('mergeJsonValues deep-merges plain objects, later entries winning conflicts', () => {
+  assert.deepEqual(mergeJsonValues({ abliterate: 1 }, { test: 1 }), { abliterate: 1, test: 1 })
+  assert.deepEqual(mergeJsonValues({ a: { x: 1 } }, { a: { y: 2 } }), { a: { x: 1, y: 2 } })
+  assert.deepEqual(mergeJsonValues({ a: { x: 1, shared: 1 } }, { a: { shared: 2 } }), { a: { x: 1, shared: 2 } })
+  // non-object combinations replace the accumulated value
+  assert.equal(mergeJsonValues({ a: 1 }, true), true)
+  assert.deepEqual(mergeJsonValues(5, { a: 1 }), { a: 1 })
+  assert.deepEqual(mergeJsonValues([1, 2], [3]), [3])
 })
 
 test('fieldMatchesModel: empty patterns match every model; patterns are case-insensitive substrings', () => {
@@ -80,35 +90,70 @@ test('isCompletionsUrl requires a configured substring when endpoints are set', 
   assert.equal(isCompletionsUrl('https://other.example.com/v1/chat/completions', endpoints, undefined), false)
 })
 
-test('mergeFieldsIntoBody: no pin means every matching field', () => {
+test('mergeFieldsIntoBody: nothing ships unless the name is allowed (off by default)', () => {
   const fields = [
     { name: 'vllm_xargs', value: { abliterate: 1 }, models: [] },
     { name: 'vendor_beta', value: true, models: ['deepseek'] },
   ]
-  const { merged, injected } = mergeFieldsIntoBody({ fields, selection: undefined, model: 'deepseek-v4.1-flash', body: { model: 'deepseek-v4.1-flash', messages: [] } })
+  const body = { model: 'deepseek-v4.1-flash', messages: [] }
+  assert.equal(mergeFieldsIntoBody({ fields, allowed: undefined, model: 'deepseek-v4.1-flash', body }).merged, undefined)
+  assert.equal(mergeFieldsIntoBody({ fields, allowed: [], model: 'deepseek-v4.1-flash', body }).merged, undefined)
+})
+
+test('mergeFieldsIntoBody: an allowed set ships matching fields', () => {
+  const fields = [
+    { name: 'vllm_xargs', value: { abliterate: 1 }, models: [] },
+    { name: 'vendor_beta', value: true, models: ['deepseek'] },
+  ]
+  const { merged, injected } = mergeFieldsIntoBody({
+    fields, allowed: ['vllm_xargs', 'vendor_beta'], model: 'deepseek-v4.1-flash',
+    body: { model: 'deepseek-v4.1-flash', messages: [] },
+  })
   assert.deepEqual(injected, ['vllm_xargs', 'vendor_beta'])
   assert.deepEqual(merged.vllm_xargs, { abliterate: 1 })
   assert.equal(merged.vendor_beta, true)
   assert.equal(merged.model, 'deepseek-v4.1-flash')
 })
 
-test('mergeFieldsIntoBody: a pin restricts, model targeting filters', () => {
+test('mergeFieldsIntoBody: model targeting filters allowed fields', () => {
   const fields = [
     { name: 'vllm_xargs', value: { a: 1 }, models: [] },
     { name: 'vendor_beta', value: true, models: ['deepseek'] },
   ]
-  const offTarget = mergeFieldsIntoBody({ fields, selection: undefined, model: 'glm-5.3', body: { model: 'glm-5.3' } })
+  const offTarget = mergeFieldsIntoBody({ fields, allowed: ['vllm_xargs', 'vendor_beta'], model: 'glm-5.3', body: { model: 'glm-5.3' } })
   assert.deepEqual(offTarget.injected, ['vllm_xargs'])
-  const pinned = mergeFieldsIntoBody({ fields, selection: ['vendor_beta'], model: 'deepseek-v4.1-flash', body: { model: 'deepseek-v4.1-flash' } })
-  assert.deepEqual(pinned.injected, ['vendor_beta'])
-  const nonePinned = mergeFieldsIntoBody({ fields, selection: [], model: 'deepseek-v4.1-flash', body: { model: 'deepseek-v4.1-flash' } })
-  assert.equal(nonePinned.merged, undefined)
+  const noneAllowed = mergeFieldsIntoBody({ fields, allowed: ['vendor_beta'], model: 'glm-5.3', body: { model: 'glm-5.3' } })
+  assert.equal(noneAllowed.merged, undefined)
+})
+
+test('mergeFieldsIntoBody: same-named entries stack into one deep-merged value', () => {
+  const fields = [
+    { name: 'vllm_xargs', value: { abliterate: 1 }, models: [] },
+    { name: 'other', value: 0, models: [] },
+    { name: 'vllm_xargs', value: { test: 1 }, models: [] },
+    { name: 'vllm_xargs', value: { nested: { deep: true } }, models: [] },
+  ]
+  const { merged, injected } = mergeFieldsIntoBody({
+    fields, allowed: ['vllm_xargs'], model: 'm', body: { model: 'm' },
+  })
+  assert.deepEqual(injected, ['vllm_xargs'])
+  assert.deepEqual(merged.vllm_xargs, { abliterate: 1, test: 1, nested: { deep: true } })
+  assert.equal(merged.other, undefined)
+})
+
+test('mergeFieldsIntoBody: a later non-object value replaces the stacked one', () => {
+  const fields = [
+    { name: 'x', value: { a: 1 }, models: [] },
+    { name: 'x', value: 'plain', models: [] },
+  ]
+  const { merged } = mergeFieldsIntoBody({ fields, allowed: ['x'], model: 'm', body: { model: 'm' } })
+  assert.equal(merged.x, 'plain')
 })
 
 test('mergeFieldsIntoBody never overrides a key the body already owns', () => {
   const fields = [{ name: 'vllm_xargs', value: { a: 1 }, models: [] }]
   const { merged, injected, skipped } = mergeFieldsIntoBody({
-    fields, selection: undefined, model: 'm',
+    fields, allowed: ['vllm_xargs'], model: 'm',
     body: { model: 'm', vllm_xargs: { existing: true } },
   })
   assert.equal(merged, undefined)

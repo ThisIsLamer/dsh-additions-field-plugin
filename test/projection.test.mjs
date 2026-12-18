@@ -1,7 +1,8 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  COMMAND_NAME, PROJECTION_KEY, parseCommandInput, createAdditionsFieldProjection,
+  COMMAND_NAME, PROJECTION_KEY, ALL_TOKEN, parseCommandInput, resolveSelection,
+  createAdditionsFieldProjection,
 } from '../projection.js'
 
 const commandRun = (seq, args) => ({
@@ -10,11 +11,11 @@ const commandRun = (seq, args) => ({
   data: { name: COMMAND_NAME, args, commandId: `c${seq}` },
 })
 
-test('parseCommandInput: empty is status, on/all clear, off empties, lists set', () => {
+test('parseCommandInput: empty is status, on/all pins every field, off empties, lists set', () => {
   assert.deepEqual(parseCommandInput(''), { kind: 'status' })
   assert.deepEqual(parseCommandInput('   '), { kind: 'status' })
-  assert.deepEqual(parseCommandInput('on'), { kind: 'default' })
-  assert.deepEqual(parseCommandInput('ALL'), { kind: 'default' })
+  assert.deepEqual(parseCommandInput('on'), { kind: 'set', names: [ALL_TOKEN] })
+  assert.deepEqual(parseCommandInput('ALL'), { kind: 'set', names: [ALL_TOKEN] })
   assert.deepEqual(parseCommandInput('off'), { kind: 'set', names: [] })
   assert.deepEqual(parseCommandInput('a,b'), { kind: 'set', names: ['a', 'b'] })
   assert.deepEqual(parseCommandInput(' b , a ,b'), { kind: 'set', names: ['a', 'b'] })
@@ -22,7 +23,6 @@ test('parseCommandInput: empty is status, on/all clear, off empties, lists set',
   assert.deepEqual(parseCommandInput('2fast'), { kind: 'invalid', argument: '2fast' })
 })
 
-const knownFields = () => new Set(['vllm_xargs', 'vendor_beta'])
 const fold = (state, event) => {
   const unit = createAdditionsFieldProjection({ fields: () => [
     { name: 'vllm_xargs', models: [] },
@@ -38,12 +38,18 @@ test('the fold pins a comma list and normalizes it', () => {
   assert.deepEqual(state.selection, ['vendor_beta', 'vllm_xargs'])
 })
 
-test('the fold clears the pin on "on" and empties it on "off"', () => {
+test('the fold pins ["all"] on "on" and [] on "off"', () => {
   let state = initState()
-  state = fold(state, commandRun(1, 'vllm_xargs'))
+  state = fold(state, commandRun(1, 'on'))
+  assert.deepEqual(state.selection, [ALL_TOKEN])
   state = fold(state, commandRun(2, 'off'))
   assert.deepEqual(state.selection, [])
-  state = fold(state, commandRun(3, 'on'))
+  state = fold(state, commandRun(3, 'vllm_xargs'))
+  assert.deepEqual(state.selection, ['vllm_xargs'])
+})
+
+test('an unpinned state stays unpinned — fields are off by default', () => {
+  const state = initState()
   assert.equal(state.selection, undefined)
 })
 
@@ -75,7 +81,7 @@ test('the fold ignores other commands and non-command events', () => {
 
 test('the fold ignores a forked-in prefix below inheritedEventCount', () => {
   const state = { sessionId: 'fork', inheritedEventCount: 5, selection: undefined }
-  const after = fold(state, commandRun(3, 'vllm_xargs'))
+  const after = fold(state, commandRun(3, 'on'))
   assert.equal(after.selection, undefined)
 })
 
@@ -86,6 +92,21 @@ test('repeating the same pin allocates nothing new', () => {
   assert.equal(again, state)
 })
 
+test('resolveSelection: no pin means nothing on (the default)', () => {
+  assert.deepEqual([...resolveSelection(undefined, ['a', 'b'])], [])
+})
+
+test('resolveSelection: the all token enables every configured name', () => {
+  assert.deepEqual([...resolveSelection([ALL_TOKEN], ['a', 'b'])].sort(), ['a', 'b'])
+  // later-configured fields are covered too — the token, not the list, is pinned
+  assert.deepEqual([...resolveSelection([ALL_TOKEN], ['a', 'c'])].sort(), ['a', 'c'])
+})
+
+test('resolveSelection: a name list intersects the configured names', () => {
+  assert.deepEqual([...resolveSelection(['a', 'ghost'], ['a', 'b'])], ['a'])
+  assert.deepEqual([...resolveSelection([], ['a', 'b'])], [])
+})
+
 test('the wire view carries live configuration and the raw pin', () => {
   const unit = createAdditionsFieldProjection({
     fields: () => [{ name: 'vllm_xargs', models: ['deepseek'] }],
@@ -93,8 +114,8 @@ test('the wire view carries live configuration and the raw pin', () => {
   const unpinned = unit.wire.view({ sessionId: 's1', inheritedEventCount: 0 })
   assert.deepEqual(unpinned.available, [{ name: 'vllm_xargs', models: ['deepseek'] }])
   assert.equal(unpinned.selected, undefined)
-  const pinned = unit.wire.view({ sessionId: 's1', inheritedEventCount: 0, selection: ['vllm_xargs'] })
-  assert.deepEqual(pinned.selected, ['vllm_xargs'])
+  const pinned = unit.wire.view({ sessionId: 's1', inheritedEventCount: 0, selection: [ALL_TOKEN] })
+  assert.deepEqual(pinned.selected, [ALL_TOKEN])
   // the view follows configuration changes live
   const reconfigured = createAdditionsFieldProjection({
     fields: () => [{ name: 'other', models: [] }],
@@ -105,7 +126,7 @@ test('the wire view carries live configuration and the raw pin', () => {
 test('the unit declares the documented key, version, and no summary', () => {
   const unit = createAdditionsFieldProjection({ fields: () => [] })
   assert.equal(unit.key, PROJECTION_KEY)
-  assert.equal(unit.stateVersion, 1)
+  assert.equal(unit.stateVersion, 2)
   assert.equal(unit.wire.summary, false)
   const state = unit.init({ id: 's9' }, 3)
   assert.deepEqual(state, { sessionId: 's9', inheritedEventCount: 3 })

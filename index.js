@@ -29,7 +29,7 @@
 import Schemastery from '@deepseek-ai/schemastery'
 import { z } from 'zod'
 import { normalizeEndpoints, normalizeFields, isCompletionsUrl, mergeFieldsIntoBody } from './fields.js'
-import { COMMAND_NAME, PROJECTION_KEY, parseCommandInput, createAdditionsFieldProjection } from './projection.js'
+import { COMMAND_NAME, PROJECTION_KEY, ALL_TOKEN, parseCommandInput, resolveSelection, createAdditionsFieldProjection } from './projection.js'
 
 /** Services this plugin requires; without them it stays inactive. */
 export const inject = ['sessionProjections', 'agents']
@@ -60,17 +60,17 @@ function liveValue(value) {
 /** Localized command result text by primary language subtag; English fallback. */
 const COMMAND_TEXT = {
   en: {
-    status: (state) => `Additional fields: ${state}. Use "fields on" (all, the default), "fields off", or "fields name1,name2".`,
+    status: (state) => `Additional fields: ${state} (off by default). Use "fields on" (all), "fields off", or "fields name1,name2".`,
     changed: (state) => `Additional fields ${state} for this chat.`,
-    all: 'all on (default)', none: 'off',
+    all: 'all on', none: 'off',
     unknownFields: (names) => `unknown field: ${names.join(', ')}`,
     unknownArgument: (argument) => `unknown argument "${argument}": use on, off, or a comma-separated field list`,
     noFields: 'no additional fields are configured yet — add them in Settings → Additional fields',
   },
   ru: {
-    status: (state) => `Дополнительные поля: ${state}. Используйте "fields on" (все, по умолчанию), "fields off" или "fields имя1,имя2".`,
+    status: (state) => `Дополнительные поля: ${state} (по умолчанию выключены). Используйте "fields on" (все), "fields off" или "fields имя1,имя2".`,
     changed: (state) => `Дополнительные поля ${state} для этого чата.`,
-    all: 'все включены (по умолчанию)', none: 'выключены',
+    all: 'все включены', none: 'выключены',
     unknownFields: (names) => `неизвестное поле: ${names.join(', ')}`,
     unknownArgument: (argument) => `неизвестный аргумент "${argument}": используйте on, off или список полей через запятую`,
     noFields: 'дополнительные поля ещё не настроены — добавьте их в Настройки → Additional fields',
@@ -138,7 +138,17 @@ export async function apply(ctx, config = {}) {
   }
 
   const unregisterProjection = await ctx.sessionProjections.register(createAdditionsFieldProjection({
-    fields: () => fieldsState().fields.map((field) => ({ name: field.name, models: field.models })),
+    // Distinct field names with unioned model patterns: several entries may
+    // share a name (their values stack), and the menu toggles the name.
+    fields: () => {
+      const byName = new Map()
+      for (const field of fieldsState().fields) {
+        const entry = byName.get(field.name)
+        if (entry === undefined) byName.set(field.name, { name: field.name, models: [...field.models] })
+        else for (const pattern of field.models) if (!entry.models.includes(pattern)) entry.models.push(pattern)
+      }
+      return [...byName.values()]
+    },
   }))
   projectionHandle = unregisterProjection
   ctx.effect(() => () => {
@@ -146,10 +156,9 @@ export async function apply(ctx, config = {}) {
   }, 'additions-field: projection handle')
 
   /**
-   * The effective selection for the chat that drives the current async
-   * chain: the initiator's own pin, else its root chat's pin, else the
-   * all-on default. Requests without an agent context (background calls)
-   * also take the default.
+   * The raw per-chat pin: the initiator's own pin, else its root chat's pin,
+   * else undefined (fields are OFF by default). Requests without an agent
+   * context (background calls) also start unpinned.
    * @returns {string[] | undefined} pinned field names, or undefined.
    */
   const selectionOfCurrentChat = () => {
@@ -173,6 +182,18 @@ export async function apply(ctx, config = {}) {
   }
 
   /**
+   * The effective set of enabled field names for the chat that drives the
+   * current async chain, resolved from the pin against the live field names
+   * (the `all` token enables every configured field, including future ones).
+   * No pin means the all-off default.
+   * @returns {Set<string>} enabled field names.
+   */
+  const enabledNames = () => resolveSelection(
+    selectionOfCurrentChat(),
+    fieldsState().fields.map((field) => field.name),
+  )
+
+  /**
    * Rewrite one fetch argument pair when it carries a matching completions
    * body. Returns the replacement arguments, or undefined to pass through.
    */
@@ -194,7 +215,7 @@ export async function apply(ctx, config = {}) {
     const model = typeof body.model === 'string' ? body.model : ''
     const { fields } = fieldsState()
     if (fields.length === 0) return undefined
-    const { merged, skipped } = mergeFieldsIntoBody({ fields, selection: selectionOfCurrentChat(), model, body })
+    const { merged, skipped } = mergeFieldsIntoBody({ fields, allowed: enabledNames(), model, body })
     for (const entry of skipped) {
       if (entry.reason === 'key already in the request body') {
         ctx.logger.warn(`additions-field: field "${entry.name}" skipped on ${safeHost(url)}: ${entry.reason}`)
@@ -270,8 +291,7 @@ export async function apply(ctx, config = {}) {
         const known = new Set(fieldsState().fields.map((field) => field.name))
         const effectiveLine = () => {
           if (known.size === 0) return text.noFields
-          const selection = stateOf(agent.session)?.selection
-          const on = selection === undefined ? [...known] : [...known].filter((name) => selection.includes(name))
+          const on = [...resolveSelection(stateOf(agent.session)?.selection, known)]
           if (on.length === 0) return text.none
           if (on.length === known.size) return text.all
           return on.sort().join(', ')
@@ -280,7 +300,7 @@ export async function apply(ctx, config = {}) {
         if (parsed.kind === 'status') return { kind: 'success', text: text.status(effectiveLine()) }
         if (parsed.kind === 'invalid') return { kind: 'error', text: text.unknownArgument(parsed.argument) }
         if (parsed.kind === 'set') {
-          const unknown = parsed.names.filter((name) => !known.has(name))
+          const unknown = parsed.names.filter((name) => name !== ALL_TOKEN && !known.has(name))
           if (unknown.length > 0) return { kind: 'error', text: text.unknownFields(unknown) }
         }
         return { kind: 'success', text: text.changed(effectiveLine()) }

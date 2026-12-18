@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.1.0
+
+- Fields are now OFF by default: nothing is sent to any provider until the
+  chat enables fields through the model menu or `/fields on`. `/fields on`
+  pins the `all` token, so fields configured later are covered too.
+- Same-named fields stack: several entries sharing one name deep-merge into
+  a single request value (later entries winning key conflicts; a non-object
+  value replaces the accumulated one). The model menu shows one row per
+  distinct name, toggling all of its entries together.
+- README: added the resulting-request curl example.
+
 ## 1.0.0
 
 - Initial release.

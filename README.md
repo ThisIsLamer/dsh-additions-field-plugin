@@ -20,8 +20,8 @@ Some inference servers read extra top-level fields from the request body — for
 
 ## What you get
 
-- **Settings → Additional fields** (and the same page on the plugin's Plugins row): a normal editor for the field list — a name (the top-level JSON key), a JSON value, optional model targeting, optional endpoint URL substrings. Live validation warns about invalid JSON, reserved key names (`model`, `messages`, …), and duplicates before you save.
-- **A per-chat toggle in the composer's model menu**: click the model name, and the row **Additional fields ▸** opens a checklist of every configured field. No pin means every matching field is on — the "always pass it" default. The selection is recorded through the `/fields` command into the session log, so it survives restarts, resume, and forks.
+- **Settings → Additional fields** (and the same page on the plugin's Plugins row): a normal editor for the field list — a name (the top-level JSON key), a JSON value, optional model targeting, optional endpoint URL substrings. Live validation warns about invalid JSON and reserved key names (`model`, `messages`, …) before you save. Several entries may share one name: their JSON objects stack (deep-merge) into a single request value.
+- **A per-chat toggle in the composer's model menu**: click the model name, and the row **Additional fields ▸** opens a checklist of every configured field. Fields are OFF by default — nothing is sent to any provider until you enable them for the chat. `/fields on` pins every field, including fields configured later. The selection is recorded through the `/fields` command into the session log, so it survives restarts, resume, and forks.
 - **A Host-side rewrite that stays out of the way**: only matching `POST …/chat/completions` (or `…/completions`) requests outside the harness origin are touched. Headers, authorization, and streaming responses are never modified; a field never overrides a key the body already owns; any failure leaves the request exactly as it was.
 
 ## Install
@@ -53,24 +53,44 @@ Fields are edited on the Settings page; the same values can be spelled by hand i
 
 ## Per-chat control
 
+Fields are OFF by default; the pin is what turns them on:
+
 ```text
 /fields          → status
-/fields on       → every field (the default; clears any pin)
-/fields off      → none
+/fields on       → every field, including fields configured later
+/fields off      → none (the default for new chats)
 /fields a,b      → exactly those fields
 ```
 
 Unknown names are rejected and never destroy an existing pin. The model-menu checklist sends the same command, so the CLI and the UI stay in sync.
 
+## What the resulting request looks like
+
+With `vllm_xargs` enabled for the chat, the Host sends your provider its normal request plus the field — nothing else changes (headers and authorization are untouched):
+
+```bash
+curl https://test-llm.example.com/v1/chat/completions \
+  -H "Authorization: Bearer <the provider's configured key>" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "test-flash",
+    "messages": [ /* the harness conversation, as usual */ ],
+    "tools": [ /* the agent tool schemas, as usual */ ],
+    "stream": true,
+    "vllm_xargs": { "test_mode": 1 }
+  }'
+```
+
 ## Notes and limits
 
 - Field values are plain configuration — do not put secrets in them. The rewrite adds body fields only; it never reads or alters credentials.
 - Model targeting is a case-insensitive substring match on the request's `model` (e.g. `deepseek` matches `deepseek-v4.1-flash`).
+- Same-named entries stack in list order; on a conflicting key the later entry wins, and a non-object value replaces the accumulated one.
 - At most 32 fields; 32 model patterns per field.
-- Requests without a driving agent (background calls) take the default — every matching field.
+- Requests without a driving agent (background calls) stay at the default — fields off.
 - English and Russian UI; the command result text follows the harness UI locale.
 
-Architecture, the exact matching rules, and the package layout: [docs/DETAIL.md](docs/DETAIL.md). Tests: `node --test test/` (37 tests, no network and no harness required).
+Architecture, the exact matching rules, and the package layout: [docs/DETAIL.md](docs/DETAIL.md). Tests: `node --test test/` (47 tests, no network and no harness required).
 
 ## License
 

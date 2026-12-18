@@ -59,8 +59,23 @@ async function mounted(options = {}) {
 const completionsUrl = 'http://test-llm.example.com/v1/chat/completions'
 const bodyOf = (call) => JSON.parse(call.init?.body ?? '')
 
-test('the tap adds every matching field to a completions POST', async () => {
+test('the tap sends nothing by default — fields are off until pinned on', async () => {
   const handle = await mounted()
+  try {
+    await globalThis.fetch(completionsUrl, {
+      method: 'POST',
+      body: JSON.stringify({ model: 'deepseek-v4.1-flash', messages: [] }),
+    })
+    const body = bodyOf(handle.calls[0])
+    assert.equal(body.vllm_xargs, undefined)
+    assert.equal(body.vendor_beta, undefined)
+  } finally {
+    handle.restore()
+  }
+})
+
+test('the tap adds every matching field once the chat pins all', async () => {
+  const handle = await mounted({ selection: ['all'] })
   try {
     await globalThis.fetch(completionsUrl, {
       method: 'POST',
@@ -80,7 +95,7 @@ test('the tap adds every matching field to a completions POST', async () => {
 })
 
 test('the tap keeps model-targeted fields off other models', async () => {
-  const handle = await mounted()
+  const handle = await mounted({ selection: ['all'] })
   try {
     await globalThis.fetch(completionsUrl, {
       method: 'POST',
@@ -109,7 +124,7 @@ test('the tap honors a pinned per-chat selection', async () => {
   }
 })
 
-test('an empty pin turns every field off', async () => {
+test('an empty pin keeps every field off', async () => {
   const handle = await mounted({ selection: [] })
   try {
     await globalThis.fetch(completionsUrl, {
@@ -124,8 +139,29 @@ test('an empty pin turns every field off', async () => {
   }
 })
 
+test('same-named fields stack into one deep-merged request value', async () => {
+  const stacked = {
+    fields: [
+      { name: 'vllm_xargs', value: '{"abliterate": 1}', models: [] },
+      { name: 'vllm_xargs', value: '{"test": 1}', models: [] },
+    ],
+    endpoints: [],
+  }
+  const handle = await mounted({ selection: ['all'], config: stacked })
+  try {
+    await globalThis.fetch(completionsUrl, {
+      method: 'POST',
+      body: JSON.stringify({ model: 'test-flash', messages: [] }),
+    })
+    const body = bodyOf(handle.calls[0])
+    assert.deepEqual(body.vllm_xargs, { abliterate: 1, test: 1 })
+  } finally {
+    handle.restore()
+  }
+})
+
 test('the tap never overrides a key the body already owns', async () => {
-  const handle = await mounted()
+  const handle = await mounted({ selection: ['all'] })
   try {
     await globalThis.fetch(completionsUrl, {
       method: 'POST',
@@ -140,7 +176,7 @@ test('the tap never overrides a key the body already owns', async () => {
 })
 
 test('the tap leaves non-completions and non-POST requests untouched', async () => {
-  const handle = await mounted()
+  const handle = await mounted({ selection: ['all'] })
   try {
     await globalThis.fetch('http://test-llm.example.com/v1/models', { method: 'GET' })
     await globalThis.fetch('http://files.example.com/upload', { method: 'POST', body: JSON.stringify({ model: 'deepseek-v4.1-flash' }) })
@@ -159,7 +195,7 @@ test('the tap leaves non-completions and non-POST requests untouched', async () 
 })
 
 test('the tap rewrites Request objects too, preserving method and headers', async () => {
-  const handle = await mounted()
+  const handle = await mounted({ selection: ['all'] })
   try {
     const request = new Request(completionsUrl, {
       method: 'POST',
@@ -192,14 +228,14 @@ test('the tap passes through non-JSON and unparseable bodies', async () => {
 })
 
 test('the tap honors configured endpoint substrings', async () => {
-  const handle = await mounted({ config: { ...CONFIG, endpoints: ['test-llm.example.com'] } })
+  const handle = await mounted({ selection: ['all'], config: { ...CONFIG, endpoints: ['test-llm.example.com'] } })
   try {
     await globalThis.fetch(completionsUrl, { method: 'POST', body: JSON.stringify({ model: 'deepseek-v4.1-flash' }) })
     assert.deepEqual(bodyOf(handle.calls[0]).vllm_xargs, { abliterate: 1 })
   } finally {
     handle.restore()
   }
-  const narrowed = await mounted({ config: { ...CONFIG, endpoints: ['other-host.example.com'] } })
+  const narrowed = await mounted({ selection: ['all'], config: { ...CONFIG, endpoints: ['other-host.example.com'] } })
   try {
     await globalThis.fetch(completionsUrl, { method: 'POST', body: JSON.stringify({ model: 'deepseek-v4.1-flash' }) })
     assert.equal(bodyOf(narrowed.calls[0]).vllm_xargs, undefined)
