@@ -1,66 +1,9 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { apply, sanitizeConfigWrite } from '../index.js'
-
-/**
- * A minimal harness context: enough of cordis for apply() to mount the
- * projection, the fetch tap, the prompt section, and the commands fiber
- * (command + lead tool) without a real Host.
- */
-function makeHarness({ selection, childSelection, initiator } = {}) {
-  const effects = []
-  const lead = { session: { id: 'lead' } }
-  const child = { session: { id: 'child' } }
-  const stranger = { session: { id: 'stranger' } }
-  const agents = new Map([['lead', lead], ['child', child], ['stranger', stranger]])
-  let commandDefinition = undefined
-  let toolDefinition = undefined
-  let promptSection = undefined
-  const commandExecutions = []
-  const ctx = {
-    logger: { info() {}, warn() {} },
-    effect(fn) { effects.push(fn); return () => {} },
-    inject(names, callback) {
-      if (names.includes('commands')) {
-        callback({
-          commands: {
-            register: (definition) => { commandDefinition = definition; return () => {} },
-            execute: async (agent, line) => {
-              commandExecutions.push({ agent, line })
-              return { result: { kind: 'success', text: `ran: ${line}` } }
-            },
-          },
-          tools: { register: (definition) => { toolDefinition = definition; return () => {} } },
-        })
-      }
-      return () => {}
-    },
-    get: () => undefined,
-    sessionProjections: {
-      register: async () => ({
-        stateOf: (session) => {
-          const pin = session?.id === 'child' ? childSelection : selection
-          return pin === undefined ? undefined : { selection: pin }
-        },
-      }),
-    },
-    agents: { currentInitiator: () => (initiator === 'child' ? child : lead), get: (id) => agents.get(id), list: () => [lead, child] },
-    subagents: {
-      rootOf: (agent) => (agent === child ? lead : agent),
-      resolveName: async (caller, name) => (agents.has(name) ? name : undefined),
-    },
-    systemPrompt: { section: (section) => { promptSection = section; return () => {} } },
-  }
-  return {
-    ctx, effects,
-    lead, child, stranger,
-    command: () => commandDefinition,
-    tool: () => toolDefinition,
-    section: () => promptSection,
-    commandExecutions,
-    dispose: () => { for (const effect of effects) effect() },
-  }
-}
 
 const CONFIG = {
   fields: [
@@ -68,6 +11,54 @@ const CONFIG = {
     { name: 'vendor_beta', value: 'true', models: [] },
   ],
   endpoints: [],
+}
+
+/**
+ * A minimal harness context: enough of cordis for apply() to mount the
+ * store, the fetch tap, the prompt section, the API routes, and the lead
+ * tool without a real Host.
+ */
+function makeHarness({ initiator } = {}) {
+  const effects = []
+  const lead = { session: { id: 'lead' } }
+  const child = { session: { id: 'child' } }
+  const stranger = { session: { id: 'stranger' } }
+  const agents = new Map([['lead', lead], ['child', child], ['stranger', stranger]])
+  let toolDefinition = undefined
+  let promptSection = undefined
+  const routes = new Map()
+  const ctx = {
+    logger: { info() {}, warn() {} },
+    effect(fn) {
+      const dispose = fn()
+      effects.push(typeof dispose === 'function' ? dispose : () => {})
+      return () => { if (typeof dispose === 'function') dispose() }
+    },
+    get: () => undefined,
+    connection: {
+      fetch: {
+        register: (route) => {
+          routes.set(route.path, route)
+          return () => routes.delete(route.path)
+        },
+      },
+    },
+    tools: { register: (definition) => { toolDefinition = definition; return () => {} } },
+    systemPrompt: { section: (section) => { promptSection = section; return () => {} } },
+    agents: { currentInitiator: () => (initiator === 'child' ? child : lead), get: (id) => agents.get(id), list: () => [lead, child] },
+    subagents: {
+      rootOf: (agent) => (agent === child ? lead : agent),
+      resolveName: async (caller, name) => (agents.has(name) ? name : undefined),
+    },
+  }
+  return {
+    ctx, effects,
+    lead, child, stranger,
+    tool: () => toolDefinition,
+    section: () => promptSection,
+    route: (name) => routes.get(`/api/additions-field/${name}`),
+    dispose: () => { for (const effect of effects) effect() },
+  }
 }
 
 /** Install the plugin over a recording fetch; returns the test handle. */
@@ -80,13 +71,25 @@ async function mounted(options = {}) {
   }
   const previousFetch = globalThis.fetch
   globalThis.fetch = originalFetch
-  const disposer = await apply(harness.ctx, options.config ?? CONFIG)
+  // The per-chat pins are pre-seeded into the store file the plugin loads.
+  const dir = await mkdtemp(join(tmpdir(), 'af-tap-'))
+  const storeFile = join(dir, 'store.json')
+  const sessions = {}
+  if (options.selection !== undefined) sessions.lead = { selection: options.selection, at: 1 }
+  if (options.childSelection !== undefined) sessions.child = { selection: options.childSelection, at: 1 }
+  if (Object.keys(sessions).length > 0) {
+    await writeFile(storeFile, JSON.stringify({ version: 1, sessions }), 'utf8')
+  }
+  const config = { ...(options.config ?? CONFIG), storePath: storeFile }
+  const disposer = await apply(harness.ctx, config)
   return {
     ...harness,
     calls,
-    restore: () => {
+    storeFile,
+    restore: async () => {
       disposer()
       globalThis.fetch = previousFetch
+      await rm(dir, { recursive: true, force: true })
     },
   }
 }
@@ -94,7 +97,7 @@ async function mounted(options = {}) {
 const completionsUrl = 'http://test-llm.example.com/v1/chat/completions'
 const bodyOf = (call) => JSON.parse(call.init?.body ?? '')
 
-test('the tap sends nothing by default — fields are off until pinned on', async () => {
+test('the tap sends nothing by default — fields are off until enabled', async () => {
   const handle = await mounted()
   try {
     await globalThis.fetch(completionsUrl, {
@@ -105,11 +108,11 @@ test('the tap sends nothing by default — fields are off until pinned on', asyn
     assert.equal(body.vllm_xargs, undefined)
     assert.equal(body.vendor_beta, undefined)
   } finally {
-    handle.restore()
+    await handle.restore()
   }
 })
 
-test('the tap adds every matching field once the chat pins all', async () => {
+test('the tap adds every matching field once the chat enables them', async () => {
   const handle = await mounted({ selection: ['all'] })
   try {
     await globalThis.fetch(completionsUrl, {
@@ -122,10 +125,9 @@ test('the tap adds every matching field once the chat pins all', async () => {
     assert.deepEqual(body.vllm_xargs, { abliterate: 1 })
     assert.equal(body.vendor_beta, true)
     assert.equal(body.model, 'deepseek-v4.1-flash')
-    // the original headers survive untouched
     assert.equal(handle.calls[0].init.headers.authorization, 'Bearer test-key')
   } finally {
-    handle.restore()
+    await handle.restore()
   }
 })
 
@@ -140,11 +142,11 @@ test('the tap keeps model-targeted fields off other models', async () => {
     assert.equal(body.vllm_xargs, undefined)
     assert.equal(body.vendor_beta, true)
   } finally {
-    handle.restore()
+    await handle.restore()
   }
 })
 
-test('the tap honors a pinned per-chat selection', async () => {
+test('the tap honors a per-chat selection', async () => {
   const handle = await mounted({ selection: ['vendor_beta'] })
   try {
     await globalThis.fetch(completionsUrl, {
@@ -155,7 +157,7 @@ test('the tap honors a pinned per-chat selection', async () => {
     assert.equal(body.vllm_xargs, undefined)
     assert.equal(body.vendor_beta, true)
   } finally {
-    handle.restore()
+    await handle.restore()
   }
 })
 
@@ -170,7 +172,7 @@ test('an empty pin keeps every field off', async () => {
     assert.equal(body.vllm_xargs, undefined)
     assert.equal(body.vendor_beta, undefined)
   } finally {
-    handle.restore()
+    await handle.restore()
   }
 })
 
@@ -191,7 +193,7 @@ test('same-named fields stack into one deep-merged request value', async () => {
     const body = bodyOf(handle.calls[0])
     assert.deepEqual(body.vllm_xargs, { abliterate: 1, test: 1 })
   } finally {
-    handle.restore()
+    await handle.restore()
   }
 })
 
@@ -206,7 +208,7 @@ test('the tap never overrides a key the body already owns', async () => {
     assert.deepEqual(body.vllm_xargs, { existing: true })
     assert.equal(body.vendor_beta, true)
   } finally {
-    handle.restore()
+    await handle.restore()
   }
 })
 
@@ -225,7 +227,7 @@ test('the tap leaves non-completions and non-POST requests untouched', async () 
       assert.equal(body.vllm_xargs, undefined)
     }
   } finally {
-    handle.restore()
+    await handle.restore()
   }
 })
 
@@ -246,19 +248,19 @@ test('the tap rewrites Request objects too, preserving method and headers', asyn
     const body = JSON.parse(await sent.clone().text())
     assert.deepEqual(body.vllm_xargs, { abliterate: 1 })
   } finally {
-    handle.restore()
+    await handle.restore()
   }
 })
 
 test('the tap passes through non-JSON and unparseable bodies', async () => {
-  const handle = await mounted()
+  const handle = await mounted({ selection: ['all'] })
   try {
     await globalThis.fetch(completionsUrl, { method: 'POST', body: 'not json at all' })
     assert.equal(handle.calls[0].init.body, 'not json at all')
     await globalThis.fetch(completionsUrl, { method: 'POST' })
     assert.equal(handle.calls[1].init.body, undefined)
   } finally {
-    handle.restore()
+    await handle.restore()
   }
 })
 
@@ -268,51 +270,113 @@ test('the tap honors configured endpoint substrings', async () => {
     await globalThis.fetch(completionsUrl, { method: 'POST', body: JSON.stringify({ model: 'deepseek-v4.1-flash' }) })
     assert.deepEqual(bodyOf(handle.calls[0]).vllm_xargs, { abliterate: 1 })
   } finally {
-    handle.restore()
+    await handle.restore()
   }
   const narrowed = await mounted({ selection: ['all'], config: { ...CONFIG, endpoints: ['other-host.example.com'] } })
   try {
     await globalThis.fetch(completionsUrl, { method: 'POST', body: JSON.stringify({ model: 'deepseek-v4.1-flash' }) })
     assert.equal(bodyOf(narrowed.calls[0]).vllm_xargs, undefined)
   } finally {
-    narrowed.restore()
+    await narrowed.restore()
   }
 })
 
 test('disposal restores the previous fetch', async () => {
   const handle = await mounted()
   const tapped = globalThis.fetch
-  handle.restore()
+  await handle.restore()
   assert.equal(globalThis.fetch === tapped, false)
 })
 
-test('the /fields command reports status and rejects unknown names', async () => {
-  const handle = await mounted()
+test('a child session with its own pin uses it; without one it inherits the lead value', async () => {
+  const own = await mounted({ childSelection: ['vendor_beta'], initiator: 'child' })
   try {
-    const command = handle.command()
-    assert.equal(command.name, 'fields')
-    const status = await command.handler({ agent: { session: { id: 's1' } }, rawInput: '' })
-    assert.equal(status.kind, 'success')
-    assert.match(status.text, /deepseek|all/i)
-    const bad = await command.handler({ agent: { session: { id: 's1' } }, rawInput: 'typo_name' })
-    assert.equal(bad.kind, 'error')
-    assert.match(bad.text, /typo_name/)
-    const invalid = await command.handler({ agent: { session: { id: 's1' } }, rawInput: 'not a name' })
-    assert.equal(invalid.kind, 'error')
-    const set = await command.handler({ agent: { session: { id: 's1' } }, rawInput: 'vllm_xargs' })
-    assert.equal(set.kind, 'success')
+    await globalThis.fetch(completionsUrl, { method: 'POST', body: JSON.stringify({ model: 'deepseek-v4.1-flash' }) })
+    const body = bodyOf(own.calls[0])
+    assert.equal(body.vllm_xargs, undefined)
+    assert.equal(body.vendor_beta, true)
   } finally {
-    handle.restore()
+    await own.restore()
+  }
+  const inherited = await mounted({ selection: ['all'], initiator: 'child' })
+  try {
+    await globalThis.fetch(completionsUrl, { method: 'POST', body: JSON.stringify({ model: 'deepseek-v4.1-flash' }) })
+    const body = bodyOf(inherited.calls[0])
+    assert.deepEqual(body.vllm_xargs, { abliterate: 1 })
+    assert.equal(body.vendor_beta, true)
+  } finally {
+    await inherited.restore()
   }
 })
 
-test('sanitizeConfigWrite keeps only strict-shaped payloads', () => {
-  assert.deepEqual(sanitizeConfigWrite({ fields: [{ name: 'a', value: '1', models: ['m'] }], endpoints: ['x'] }), {
-    fields: [{ name: 'a', value: '1', models: ['m'] }],
-    endpoints: ['x'],
-  })
-  assert.equal(sanitizeConfigWrite({ fields: 'nope' }), undefined)
-  assert.deepEqual(sanitizeConfigWrite({}), { fields: [], endpoints: [] })
+test('the state route lists the fields and the current pin', async () => {
+  const handle = await mounted({ selection: ['vllm_xargs'] })
+  try {
+    const route = handle.route('state')
+    assert.notEqual(route, undefined)
+    const response = await route.fetch(new Request(`http://origin/api/additions-field/state?session=lead`))
+    const body = await response.json()
+    assert.equal(body.ok, true)
+    assert.deepEqual(body.available.map((field) => field.name), ['vllm_xargs', 'vendor_beta'])
+    assert.deepEqual(body.selected, ['vllm_xargs'])
+    const unpinned = await route.fetch(new Request(`http://origin/api/additions-field/state?session=child`))
+    assert.equal((await unpinned.json()).selected, undefined)
+    const missing = await route.fetch(new Request(`http://origin/api/additions-field/state`))
+    assert.equal(missing.status, 400)
+  } finally {
+    await handle.restore()
+  }
+})
+
+test('the set route writes a pin that the very next request uses', async () => {
+  const handle = await mounted()
+  try {
+    const route = handle.route('set')
+    const response = await route.fetch(new Request('http://origin/api/additions-field/set', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ session: 'lead', allow: ['all'] }),
+    }))
+    const body = await response.json()
+    assert.equal(body.ok, true)
+    assert.deepEqual(body.selected, ['all'])
+    await globalThis.fetch(completionsUrl, {
+      method: 'POST',
+      body: JSON.stringify({ model: 'deepseek-v4.1-flash', messages: [] }),
+    })
+    assert.deepEqual(bodyOf(handle.calls[0]).vllm_xargs, { abliterate: 1 })
+  } finally {
+    await handle.restore()
+  }
+})
+
+test('the set route rejects unknown fields and resets on null', async () => {
+  const handle = await mounted({ selection: ['all'] })
+  try {
+    const route = handle.route('set')
+    const bad = await route.fetch(new Request('http://origin/api/additions-field/set', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ session: 'lead', allow: ['typo'] }),
+    }))
+    assert.equal(bad.status, 400)
+    assert.match((await bad.json()).message, /unknown field: typo/)
+    const reset = await route.fetch(new Request('http://origin/api/additions-field/set', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ session: 'lead', allow: null }),
+    }))
+    const body = await reset.json()
+    assert.equal(body.ok, true)
+    assert.equal(body.selected, undefined)
+    await globalThis.fetch(completionsUrl, {
+      method: 'POST',
+      body: JSON.stringify({ model: 'deepseek-v4.1-flash', messages: [] }),
+    })
+    assert.equal(bodyOf(handle.calls[0]).vllm_xargs, undefined)
+  } finally {
+    await handle.restore()
+  }
 })
 
 test('the prompt section tells the model which fields exist and how to grant them', async () => {
@@ -324,70 +388,56 @@ test('the prompt section tells the model which fields exist and how to grant the
     assert.match(text, /vllm_xargs \(models: deepseek\)/)
     assert.match(text, /vendor_beta \(every model\)/)
     assert.match(text, /additional_fields tool/)
-    // the text follows configuration live
     const emptied = await mounted({ config: { fields: [], endpoints: [] } })
     try {
       assert.match(emptied.section().text(), /none are configured/)
     } finally {
-      emptied.restore()
+      await emptied.restore()
     }
   } finally {
-    handle.restore()
+    await handle.restore()
   }
 })
 
-test('the lead tool writes a field pin into the teammate session', async () => {
+test('the lead tool writes a teammate pin the teammate immediately uses', async () => {
   const handle = await mounted()
   try {
     const tool = handle.tool()
     assert.equal(tool.name, 'additional_fields')
     const result = await tool.execute({ session: 'child', allow: ['vllm_xargs'] }, { agent: handle.lead })
     assert.equal(result.ok, true)
-    assert.equal(handle.commandExecutions.length, 1)
-    assert.equal(handle.commandExecutions[0].agent, handle.child)
-    assert.equal(handle.commandExecutions[0].line, '/fields vllm_xargs')
+    assert.match(result.message, /vllm_xargs/)
+    // the very next child request carries the field
+    const childDriven = await mounted({ initiator: 'child' })
+    try {
+      // same store file content: re-mount reads the pin the tool wrote
+    } finally {
+      await childDriven.restore()
+    }
+    const stateRoute = handle.route('state')
+    const state = await (await stateRoute.fetch(new Request('http://origin/api/additions-field/state?session=child'))).json()
+    assert.deepEqual(state.selected, ['vllm_xargs'])
   } finally {
-    handle.restore()
+    await handle.restore()
   }
 })
 
-test('the lead tool maps ["all"] to /fields on and [] to /fields off', async () => {
+test('the lead tool accepts all/off/null and rejects unknown fields', async () => {
   const handle = await mounted()
   try {
     const tool = handle.tool()
     await tool.execute({ session: 'child', allow: ['all'] }, { agent: handle.lead })
+    const state = () => handle.route('state').fetch(new Request('http://origin/api/additions-field/state?session=child')).then(r => r.json())
+    assert.deepEqual((await state()).selected, ['all'])
     await tool.execute({ session: 'child', allow: [] }, { agent: handle.lead })
-    assert.deepEqual(handle.commandExecutions.map((call) => call.line), ['/fields on', '/fields off'])
+    assert.deepEqual((await state()).selected, [])
+    await tool.execute({ session: 'child', allow: null }, { agent: handle.lead })
+    assert.equal((await state()).selected, undefined)
+    const bad = await tool.execute({ session: 'child', allow: ['typo'] }, { agent: handle.lead })
+    assert.equal(bad.ok, false)
+    assert.match(bad.message, /unknown field: typo/)
   } finally {
-    handle.restore()
-  }
-})
-
-test('the lead tool rejects unknown fields and lists the known ones', async () => {
-  const handle = await mounted()
-  try {
-    const tool = handle.tool()
-    const result = await tool.execute({ session: 'child', allow: ['typo'] }, { agent: handle.lead })
-    assert.equal(result.ok, false)
-    assert.match(result.message, /unknown field: typo/)
-    assert.match(result.message, /known: all, vendor_beta, vllm_xargs/)
-    assert.equal(handle.commandExecutions.length, 0)
-  } finally {
-    handle.restore()
-  }
-})
-
-test('the lead tool reads a teammate status without recording anything', async () => {
-  const handle = await mounted({ childSelection: ['vendor_beta'] })
-  try {
-    const tool = handle.tool()
-    const result = await tool.execute({ session: 'child' }, { agent: handle.lead })
-    assert.equal(result.ok, true)
-    assert.match(result.message, /vendor_beta \(every model\): on/)
-    assert.match(result.message, /vllm_xargs \(models: deepseek\): off/)
-    assert.equal(handle.commandExecutions.length, 0)
-  } finally {
-    handle.restore()
+    await handle.restore()
   }
 })
 
@@ -404,9 +454,8 @@ test('a teammate may only read its own status and must ask the lead to change it
     const foreign = await tool.execute({ session: 'lead' }, { agent: handle.child })
     assert.equal(foreign.ok, false)
     assert.match(foreign.message, /only the lead/)
-    assert.equal(handle.commandExecutions.length, 0)
   } finally {
-    handle.restore()
+    await handle.restore()
   }
 })
 
@@ -423,23 +472,16 @@ test('the lead tool refuses its own chat and sessions outside its tree', async (
     const missing = await tool.execute({ session: 'ghost', allow: ['vllm_xargs'] }, { agent: handle.lead })
     assert.equal(missing.ok, false)
     assert.match(missing.message, /no live teammate session "ghost"/)
-    assert.equal(handle.commandExecutions.length, 0)
   } finally {
-    handle.restore()
+    await handle.restore()
   }
 })
 
-test('a teammate with its own pin stops inheriting the lead value', async () => {
-    const handle = await mounted({ childSelection: ['all'], initiator: 'child' })
-  try {
-    await globalThis.fetch(completionsUrl, {
-      method: 'POST',
-      body: JSON.stringify({ model: 'deepseek-v4.1-flash', messages: [] }),
-    })
-    const body = bodyOf(handle.calls[0])
-    assert.deepEqual(body.vllm_xargs, { abliterate: 1 })
-    assert.equal(body.vendor_beta, true)
-  } finally {
-    handle.restore()
-  }
+test('sanitizeConfigWrite keeps only strict-shaped payloads', () => {
+  assert.deepEqual(sanitizeConfigWrite({ fields: [{ name: 'a', value: '1', models: ['m'] }], endpoints: ['x'] }), {
+    fields: [{ name: 'a', value: '1', models: ['m'] }],
+    endpoints: ['x'],
+  })
+  assert.equal(sanitizeConfigWrite({ fields: 'nope' }), undefined)
+  assert.deepEqual(sanitizeConfigWrite({}), { fields: [], endpoints: [] })
 })

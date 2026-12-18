@@ -1,8 +1,9 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  normalizeField, normalizeFields, fieldMatchesModel, normalizeEndpoints,
-  isCompletionsUrl, mergeFieldsIntoBody, mergeJsonValues, RESERVED_BODY_KEYS,
+  ALL_TOKEN, resolveSelection, normalizeField, normalizeFields, fieldMatchesModel,
+  normalizeEndpoints, isCompletionsUrl, mergeFieldsIntoBody, mergeJsonValues,
+  RESERVED_BODY_KEYS,
 } from '../fields.js'
 
 test('normalizeField accepts a well-formed entry and parses its value', () => {
@@ -171,4 +172,18 @@ test('RESERVED_BODY_KEYS covers the keys the OpenAI body owns', () => {
   for (const key of ['model', 'messages', 'stream', 'tools', 'temperature', 'max_tokens']) {
     assert.equal(RESERVED_BODY_KEYS.has(key), true, key)
   }
+})
+
+test('resolveSelection: no pin means nothing on (the default)', () => {
+  assert.deepEqual([...resolveSelection(undefined, ['a', 'b'])], [])
+})
+
+test('resolveSelection: the all token enables every configured name', () => {
+  assert.deepEqual([...resolveSelection([ALL_TOKEN], ['a', 'b'])].sort(), ['a', 'b'])
+  assert.deepEqual([...resolveSelection([ALL_TOKEN], ['a', 'c'])].sort(), ['a', 'c'])
+})
+
+test('resolveSelection: a name list intersects the configured names', () => {
+  assert.deepEqual([...resolveSelection(['a', 'ghost'], ['a', 'b'])], ['a'])
+  assert.deepEqual([...resolveSelection([], ['a', 'b'])], [])
 })

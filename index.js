@@ -16,23 +16,31 @@
  *   substrings. The rewrite is additive: headers, authorization, and the
  *   response path are untouched, and a field whose key already exists in
  *   the body is skipped, never overridden.
- * - PER-CHAT selection lives in the session log: `/fields on|off|a,b` (the
- *   model-menu item in the composer sends the same command), folded by a
- *   projection. No pin means every field is on — the "always pass it"
- *   default. A subagent without its own pin inherits its root chat's pin.
- *
- * The tap wraps globalThis.fetch on this Host process only; disposal
- * restores the previous function. Nothing is logged per request: only
- * actual problems (a skipped collision, an unparseable body) warn.
+ * - PER-CHAT selection lives in a Host-side store (a small JSON file),
+ *   COMPLETELY OUTSIDE the session log: the composer's model-menu item
+ *   writes it through this plugin's own API routes, so toggling is real
+ *   time (the very next request uses the new set), invisible to the
+ *   conversation, and free for the model's context — these keys only flip
+ *   switches inside the model; they are not dialogue. No entry means the
+ *   default: everything off. A pin of `[]` is an explicit off; the literal
+ *   `all` enables every configured field, including later ones. A
+ *   subagent without its own pin inherits its root chat's pin.
+ * - The `additional_fields` tool lets the model grant fields to the
+ *   subagents it spawns (lead-only writes), and a system-prompt section
+ *   lists the fields so the model knows what it can pass.
  */
 
 import Schemastery from '@deepseek-ai/schemastery'
 import { z } from 'zod'
-import { normalizeEndpoints, normalizeFields, isCompletionsUrl, mergeFieldsIntoBody } from './fields.js'
-import { COMMAND_NAME, PROJECTION_KEY, ALL_TOKEN, parseCommandInput, resolveSelection, createAdditionsFieldProjection } from './projection.js'
+import { join } from 'node:path'
+import {
+  ALL_TOKEN, normalizeEndpoints, normalizeFields, isCompletionsUrl,
+  mergeFieldsIntoBody, resolveSelection,
+} from './fields.js'
+import { createSessionSelectionStore } from './store.js'
 
 /** Services this plugin requires; without them it stays inactive. */
-export const inject = ['sessionProjections', 'agents', 'subagents', 'systemPrompt']
+export const inject = ['agents', 'subagents', 'systemPrompt', 'tools', 'connection']
 
 /** Plugin configuration. Volatile: the Settings page edits reach the running
  * fiber through `loader/volatile-update` without a remount, so the next
@@ -44,6 +52,7 @@ export const Config = Schemastery.object({
     models: Schemastery.array(Schemastery.string()).default([]).description('Optional model-id substrings this field targets; empty targets every model.'),
   })).default([]).volatile().description('Additional fields injected into matching LLM request bodies.'),
   endpoints: Schemastery.array(Schemastery.string()).default([]).volatile().description('Optional URL substrings narrowing the rewrite; empty matches any completions endpoint outside the harness origin.'),
+  storePath: Schemastery.string().default('').description('File the per-chat selections persist in; empty uses <DSH home>/additions-field.json.'),
 }).description('Additional request-body fields for LLM calls.')
 
 /**
@@ -57,25 +66,8 @@ function liveValue(value) {
   return value
 }
 
-/** Localized command result text by primary language subtag; English fallback. */
-const COMMAND_TEXT = {
-  en: {
-    status: (state) => `Additional fields: ${state} (off by default). Use "fields on" (all), "fields off", or "fields name1,name2".`,
-    changed: (state) => `Additional fields ${state} for this chat.`,
-    all: 'all on', none: 'off',
-    unknownFields: (names) => `unknown field: ${names.join(', ')}`,
-    unknownArgument: (argument) => `unknown argument "${argument}": use on, off, or a comma-separated field list`,
-    noFields: 'no additional fields are configured yet — add them in Settings → Additional fields',
-  },
-  ru: {
-    status: (state) => `Дополнительные поля: ${state} (по умолчанию выключены). Используйте "fields on" (все), "fields off" или "fields имя1,имя2".`,
-    changed: (state) => `Дополнительные поля ${state} для этого чата.`,
-    all: 'все включены', none: 'выключены',
-    unknownFields: (names) => `неизвестное поле: ${names.join(', ')}`,
-    unknownArgument: (argument) => `неизвестный аргумент "${argument}": используйте on, off или список полей через запятую`,
-    noFields: 'дополнительные поля ещё не настроены — добавьте их в Настройки → Additional fields',
-  },
-}
+/** Prefix of this plugin's API routes on the harness origin. */
+const ROUTE_PREFIX = '/api/additions-field'
 
 /** One field entry of the config schema, spelled for zod-validated storage. */
 const fieldEntrySchema = z.object({
@@ -126,16 +118,14 @@ export async function apply(ctx, config = {}) {
   for (const problem of initial.problems) ctx.logger.warn(`additions-field: ${problem}`)
   ctx.logger.info(`additions-field: host half active (${initial.fields.length} field${initial.fields.length === 1 ? '' : 's'}, tap on chat/completions requests)`)
 
-  /** Ready projection handle; undefined until registration settles. */
-  let projectionHandle = undefined
-  const stateOf = (session) => {
-    if (projectionHandle === undefined || session === undefined) return undefined
-    try {
-      return projectionHandle.stateOf(session)
-    } catch {
-      return undefined
-    }
-  }
+  /** The per-chat selection store: outside the session log by design. */
+  const configuredStorePath = String(liveValue(config.storePath) ?? '').trim()
+  const store = createSessionSelectionStore({
+    file: configuredStorePath !== ''
+      ? configuredStorePath
+      : join(process.env.DSH_HOME ?? '.', 'additions-field.json'),
+  })
+  await store.load()
 
   /** The root agent of one agent's tree, or the agent itself when the
    * subagents service is unavailable or the scope is foreign. */
@@ -161,8 +151,8 @@ export async function apply(ctx, config = {}) {
   /**
    * A prompt section telling every agent which additional request fields
    * exist and how to grant them to a subagent: the model learns both the
-   * capability and the exact names it may pass. The text is re-evaluated on
-   * every assembly, so Settings-page edits reach the next prompt without a
+   * capability and the exact names. The text is re-evaluated on every
+   * assembly, so Settings-page edits reach the next prompt without a
    * re-registration.
    */
   ctx.systemPrompt.section({
@@ -176,58 +166,49 @@ export async function apply(ctx, config = {}) {
       return [
         'Additional LLM request fields the Host can add to outgoing LLM request bodies:',
         ...lines,
-        'Fields are OFF by default. When a subagent needs them, call the additional_fields tool with the teammate name and allow: ["all"] or a list of these names; [] disables. Each teammate keeps its own durable choice; the lead chat\'s own fields are user-controlled (the "Additional fields" rows in the model menu).',
+        'Fields are OFF by default. When a subagent needs them, call the additional_fields tool with the teammate name and allow: ["all"] or a list of these names; [] disables. Each teammate keeps its own choice; the lead chat\'s own fields are user-controlled (the "Additional fields" rows in the model menu).',
       ].join('\n')
     },
   })
 
-  const unregisterProjection = await ctx.sessionProjections.register(createAdditionsFieldProjection({
-    // Distinct field names with unioned model patterns: several entries may
-    // share a name (their values stack), and the menu toggles the name.
-    fields: distinctFields,
-  }))
-  projectionHandle = unregisterProjection
-  ctx.effect(() => () => {
-    projectionHandle = undefined
-  }, 'additions-field: projection handle')
-
   /**
-   * The raw per-chat pin: the initiator's own pin, else its root chat's pin,
-   * else undefined (fields are OFF by default). Requests without an agent
-   * context (background calls) also start unpinned.
-   * @returns {string[] | undefined} pinned field names, or undefined.
+   * The raw per-chat pin for one session: its own entry, else its root
+   * chat's entry, else undefined (the all-off default).
    */
-  const selectionOfCurrentChat = () => {
-    let agent
-    try {
-      agent = ctx.agents?.currentInitiator?.()
-    } catch {
-      agent = undefined
-    }
-    if (agent === undefined || agent === null) return undefined
-    const own = stateOf(agent.session)?.selection
+  const pinOf = (session) => {
+    const id = session?.id
+    if (typeof id !== 'string' || id === '') return undefined
+    const own = store.read(id)
+    if (own !== undefined) return own
+    return undefined
+  }
+  const pinOfAgent = (agent) => {
+    const own = pinOf(agent?.session)
     if (own !== undefined) return own
     try {
-      const subagents = typeof ctx.get === 'function' ? ctx.get('subagents') : undefined
-      const root = typeof subagents?.rootOf === 'function' ? subagents.rootOf(agent) : agent
-      if (root !== undefined && root !== null && root !== agent) {
-        return stateOf(root.session)?.selection
-      }
+      const root = rootOfAgent(agent)
+      if (root !== undefined && root !== null && root !== agent) return pinOf(root.session)
     } catch { /* a foreign scope keeps the default */ }
     return undefined
   }
 
   /**
    * The effective set of enabled field names for the chat that drives the
-   * current async chain, resolved from the pin against the live field names
-   * (the `all` token enables every configured field, including future ones).
-   * No pin means the all-off default.
+   * current async chain (the initiator's pin, else its root's, else the
+   * all-off default). Requests without an agent context (background calls)
+   * also start unpinned.
    * @returns {Set<string>} enabled field names.
    */
-  const enabledNames = () => resolveSelection(
-    selectionOfCurrentChat(),
-    fieldsState().fields.map((field) => field.name),
-  )
+  const enabledNames = () => {
+    let agent
+    try {
+      agent = ctx.agents?.currentInitiator?.()
+    } catch {
+      agent = undefined
+    }
+    if (agent === undefined || agent === null) return new Set()
+    return resolveSelection(pinOfAgent(agent), fieldsState().fields.map((field) => field.name))
+  }
 
   /**
    * Rewrite one fetch argument pair when it carries a matching completions
@@ -299,159 +280,170 @@ export async function apply(ctx, config = {}) {
     ctx.logger.warn('additions-field: globalThis.fetch is missing; no request is rewritten')
   }
 
-  /** Localized command text, following the harness UI locale preference. */
-  const commandTextOf = () => {
-    try {
-      const settings = typeof ctx.get === 'function' ? ctx.get('settings') : undefined
-      const preference = typeof settings?.describe === 'function'
-        ? settings.describe().find((row) => row?.ns === 'locale')?.value?.preference
-        : undefined
-      const primary = typeof preference === 'string' ? preference.split('-')[0]?.toLowerCase() : undefined
-      if (primary !== undefined && Object.prototype.hasOwnProperty.call(COMMAND_TEXT, primary)) {
-        return COMMAND_TEXT[primary]
-      }
-    } catch {
-      // A missing settings service or an unreadable preference keeps English.
+  /**
+   * Validate one "allow" write (from the API route or the lead tool):
+   * `undefined`/`null` clears to the default, an array is the pin.
+   * @returns {{ kind: 'clear' } | { kind: 'set', tokens: string[] } | { kind: 'invalid', reason: string }}
+   */
+  const normalizeAllow = (allow) => {
+    if (allow === undefined || allow === null) return { kind: 'clear' }
+    if (!Array.isArray(allow) || allow.length > 33 || allow.some((token) => typeof token !== 'string' || token.trim() === '')) {
+      return { kind: 'invalid', reason: '"allow" must be an array of up to 33 non-empty field names (or the literal "all"), or null to reset' }
     }
-    return COMMAND_TEXT.en
+    const tokens = [...new Set(allow.map((token) => token.trim()))].sort()
+    const known = new Set(fieldsState().fields.map((field) => field.name))
+    known.add(ALL_TOKEN)
+    const unknown = tokens.filter((token) => !known.has(token))
+    if (unknown.length > 0) {
+      return { kind: 'invalid', reason: `unknown field: ${unknown.join(', ')}; known: ${[...known].sort().join(', ')}` }
+    }
+    return { kind: 'set', tokens }
   }
 
-  const commandsFiber = ctx.inject(['commands'], (commandCtx) => {
-    const unregisterCommand = commandCtx.commands.register({
-      definitionId: 'dsh-additions-field',
-      name: COMMAND_NAME,
-      description: 'Control the additional request-body fields for this chat: on (all, the default), off, or a comma-separated field list; empty for status',
-      input: { hint: '<on|off|field,field,...>' },
-      handler: async ({ agent, rawInput }) => {
-        const text = commandTextOf()
-        const known = new Set(fieldsState().fields.map((field) => field.name))
-        const effectiveLine = () => {
-          if (known.size === 0) return text.noFields
-          const on = [...resolveSelection(stateOf(agent.session)?.selection, known)]
-          if (on.length === 0) return text.none
-          if (on.length === known.size) return text.all
-          return on.sort().join(', ')
-        }
-        const parsed = parseCommandInput(rawInput)
-        if (parsed.kind === 'status') return { kind: 'success', text: text.status(effectiveLine()) }
-        if (parsed.kind === 'invalid') return { kind: 'error', text: text.unknownArgument(parsed.argument) }
-        if (parsed.kind === 'set') {
-          const unknown = parsed.names.filter((name) => name !== ALL_TOKEN && !known.has(name))
-          if (unknown.length > 0) return { kind: 'error', text: text.unknownFields(unknown) }
-        }
-        return { kind: 'success', text: text.changed(effectiveLine()) }
-      },
-    })
+  /** The state payload one chat's menu reads. */
+  const stateOfSession = (sessionId) => ({
+    ok: true,
+    available: distinctFields(),
+    ...(store.read(sessionId) !== undefined ? { selected: store.read(sessionId) } : {}),
+  })
 
-    // Lead tool: the model grants additional request fields to a subagent.
-    // Writes reuse the stock `/fields` command against the TARGET agent, so
-    // the durable pin, the projection fold, and the localized result text
-    // all reuse the host implementation; reads are pure getters that record
-    // nothing in the target's log. Only the lead may write; a teammate may
-    // read its own status. The lead's OWN chat stays user-controlled (the
-    // model menu or /fields), mirroring the MCP availability tool.
-    const unregisterTool = commandCtx.tools.register({
-      name: 'additional_fields',
-      description: 'Read or set the additional LLM request-body fields for teammate (subagent) sessions. Only the lead (root) session may set values or read other sessions; a teammate may call this only for itself, without "allow", to read its own status — and must ask the lead to change it. "allow" is the replacement list of configured field names, or ["all"] for every configured field, or [] to disable. Fields are off by default; each teammate keeps its own durable choice that overrides the inherited lead value, and a set choice survives restarts and session resume.',
-      parameters: {
+  /**
+   * Apply one "allow" write to the store and answer with the new pin.
+   */
+  const applyAllow = async (sessionId, allow) => {
+    const normalized = normalizeAllow(allow)
+    if (normalized.kind === 'invalid') return { ok: false, error: 'invalid', message: normalized.reason }
+    if (normalized.kind === 'clear') {
+      await store.write(sessionId, undefined)
+      return stateOfSession(sessionId)
+    }
+    await store.write(sessionId, normalized.tokens)
+    return stateOfSession(sessionId)
+  }
+
+  // The plugin's API routes on the harness origin: the composer's model-menu
+  // item reads and writes the per-chat selection here. Same-origin with the
+  // page's own credentials — exactly the trust level of every other harness
+  // API route. Nothing here touches any session log.
+  const readJsonBody = async (request) => {
+    try {
+      return await request.json()
+    } catch {
+      return undefined
+    }
+  }
+  const routes = [
+    ['state', 'GET', async (request) => {
+      const session = new URL(request.url).searchParams.get('session') ?? ''
+      if (session === '') return Response.json({ ok: false, error: 'invalid', message: 'a session id is required' }, { status: 400 })
+      return Response.json(stateOfSession(session))
+    }],
+    ['set', 'POST', async (request) => {
+      const body = await readJsonBody(request)
+      const session = typeof body?.session === 'string' ? body.session.trim() : ''
+      if (session === '') return Response.json({ ok: false, error: 'invalid', message: 'a session id is required' }, { status: 400 })
+      const result = await applyAllow(session, body?.allow)
+      if (result.ok !== true) return Response.json(result, { status: 400 })
+      return Response.json(result)
+    }],
+  ]
+  for (const [endpoint, method, handle] of routes) {
+    const path = `${ROUTE_PREFIX}/${endpoint}`
+    ctx.effect(() => ctx.connection.fetch.register({
+      path,
+      methods: [method],
+      requestBody: 'buffered',
+      fetch: (request) => handle(request),
+    }), `additions-field: ${path}`)
+  }
+
+  // The model-facing tool: grants fields to teammates. Writes go to the
+  // same store the model menu uses — durable across restarts, invisible to
+  // every conversation. Only the lead may write; a teammate may read its
+  // own status; the lead's OWN chat stays user-controlled (the model menu).
+  const unregisterTool = ctx.tools.register({
+    name: 'additional_fields',
+    description: 'Read or set the additional LLM request-body fields for teammate (subagent) sessions. Only the lead (root) session may set values or read other sessions; a teammate may call this only for itself, without "allow", to read its own status — and must ask the lead to change it. "allow" is the replacement list of configured field names, or ["all"] for every configured field, or [] to disable, or null to reset to the default. Fields are off by default; each teammate keeps its own durable choice that overrides the inherited lead value.',
+    parameters: {
+      type: 'object',
+      properties: {
+        session: { type: 'string', description: 'Teammate name or session id (a teammate must pass its own; the lead may pass any member of its tree except itself).' },
+        allow: { type: 'array', items: { type: 'string' }, maxItems: 33, description: 'Replacement list of configured field names, or ["all"] for every field ([] disables, null resets). Omit to read the current status. Lead only.' },
+      },
+      required: ['session'],
+    },
+    output: {
+      schema: {
         type: 'object',
         properties: {
-          session: { type: 'string', description: 'Teammate name or session id (a teammate must pass its own; the lead may pass any member of its tree except itself).' },
-          allow: { type: 'array', items: { type: 'string' }, maxItems: 33, description: 'Replacement list of configured field names, or ["all"] for every field ([] disables). Omit to read the current status. Lead only.' },
+          ok: { type: 'boolean' },
+          message: { type: 'string' },
         },
-        required: ['session'],
+        required: ['ok', 'message'],
+        additionalProperties: false,
       },
-      output: {
-        schema: {
-          type: 'object',
-          properties: {
-            ok: { type: 'boolean' },
-            message: { type: 'string' },
-          },
-          required: ['ok', 'message'],
-          additionalProperties: false,
-        },
-        render: (args, value) => [{ type: 'text', text: String(value?.message ?? '') }],
-      },
-      execute: async (args, exec) => {
-        const caller = exec.agent
-        const callerRoot = rootOfAgent(caller)
-        const callerIsLead = callerRoot === caller
-        const session = typeof args?.session === 'string' ? args.session.trim() : ''
-        const allow = args?.allow
-        const allowValid = allow === undefined
-          || (Array.isArray(allow) && allow.length <= 33 && allow.every((token) => typeof token === 'string' && token.trim() !== ''))
-        if (session === '' || !allowValid) {
-          return { ok: false, message: 'invalid arguments: "session" must be a non-empty teammate name or session id, and "allow", when present, must be an array of up to 33 non-empty field names (or the literal "all")' }
+      render: (args, value) => [{ type: 'text', text: String(value?.message ?? '') }],
+    },
+    execute: async (args, exec) => {
+      const caller = exec.agent
+      const callerRoot = rootOfAgent(caller)
+      const callerIsLead = callerRoot === caller
+      const session = typeof args?.session === 'string' ? args.session.trim() : ''
+      if (session === '') {
+        return { ok: false, message: 'invalid arguments: "session" must be a non-empty teammate name or session id' }
+      }
+      let target = ctx.agents.get(session)
+      if (target === undefined) {
+        try {
+          const id = await ctx.subagents.resolveName(caller, session, exec.signal)
+          target = id === undefined ? undefined : ctx.agents.get(id)
+        } catch {
+          target = undefined
         }
-        let target = ctx.agents.get(session)
-        if (target === undefined) {
-          try {
-            const id = await ctx.subagents.resolveName(caller, session, exec.signal)
-            target = id === undefined ? undefined : ctx.agents.get(id)
-          } catch {
-            target = undefined
-          }
+      }
+      if (target === undefined) {
+        return { ok: false, message: `no live teammate session "${session}" in this tree` }
+      }
+      if (rootOfAgent(target) !== callerRoot) {
+        return { ok: false, message: `session "${session}" is not a member of this tree` }
+      }
+      const listingOf = (agent, label) => {
+        const fields = distinctFields()
+        const on = resolveSelection(pinOfAgent(agent), fields.map((field) => field.name))
+        const lines = fields.map((field) => {
+          const targeted = field.models.length > 0 ? ` (models: ${field.models.join(', ')})` : ' (every model)'
+          return `- ${field.name}${targeted}: ${on.has(field.name) ? 'on' : 'off'}`
+        })
+        return `Additional request fields for "${label}":\n${lines.join('\n')}\nSet with allow: ["all"] or a list of names; [] disables.`
+      }
+      if (!callerIsLead) {
+        if (target !== caller) {
+          return { ok: false, message: 'only the lead may read or manage other sessions\' additional fields' }
         }
-        if (target === undefined) {
-          return { ok: false, message: `no live teammate session "${session}" in this tree` }
+        if (args?.allow !== undefined) {
+          return { ok: false, message: 'only the lead can change additional fields.\nTo change them for this session, ask the lead.' }
         }
-        if (rootOfAgent(target) !== callerRoot) {
-          return { ok: false, message: `session "${session}" is not a member of this tree` }
-        }
-        const listingOf = (agent, label) => {
-          const fields = distinctFields()
-          const on = resolveSelection(stateOf(agent.session)?.selection, fields.map((field) => field.name))
-          const lines = fields.map((field) => {
-            const targeted = field.models.length > 0 ? ` (models: ${field.models.join(', ')})` : ' (every model)'
-            return `- ${field.name}${targeted}: ${on.has(field.name) ? 'on' : 'off'}`
-          })
-          return `Additional request fields for "${label}":\n${lines.join('\n')}\nSet with allow: ["all"] or a list of names; [] disables.`
-        }
-        if (!callerIsLead) {
-          if (target !== caller) {
-            return { ok: false, message: 'only the lead may read or manage other sessions\' additional fields' }
-          }
-          if (allow !== undefined) {
-            return { ok: false, message: 'only the lead can change additional fields.\nTo change them for this session, ask the lead.' }
-          }
-          return { ok: true, message: listingOf(caller, session) }
-        }
-        if (target === caller) {
-          return { ok: false, message: 'additional fields are user-controlled for this chat. If you need to change them, ask the user (the "Additional fields" rows in the model menu or the "/fields" command); this tool only manages teammates.' }
-        }
-        if (allow === undefined) {
-          return { ok: true, message: listingOf(target, session) }
-        }
-        const tokens = [...new Set(allow.map((token) => token.trim()))].sort()
-        const known = new Set(fieldsState().fields.map((field) => field.name))
-        known.add(ALL_TOKEN)
-        const unknown = tokens.filter((token) => !known.has(token))
-        if (unknown.length > 0) {
-          return { ok: false, message: `unknown field: ${unknown.join(', ')}; known: ${[...known].sort().join(', ')}` }
-        }
-        const line = tokens.length === 0
-          ? '/fields off'
-          : tokens.length === 1 && tokens[0] === ALL_TOKEN ? '/fields on' : `/fields ${tokens.join(',')}`
-        const execution = await commandCtx.commands.execute(target, line, [], exec.signal)
-        if (execution === undefined || execution === null) {
-          return { ok: false, message: 'the /fields command did not execute' }
-        }
-        return execution.result?.kind === 'error'
-          ? { ok: false, message: execution.result.text }
-          : { ok: true, message: execution.result.text }
-      },
-    })
-
-    return () => {
-      unregisterCommand()
-      unregisterTool()
-    }
+        return { ok: true, message: listingOf(caller, session) }
+      }
+      if (target === caller) {
+        return { ok: false, message: 'additional fields are user-controlled for this chat. If you need to change them, ask the user (the "Additional fields" rows in the model menu); this tool only manages teammates.' }
+      }
+      if (args?.allow === undefined) {
+        return { ok: true, message: listingOf(target, session) }
+      }
+      const targetId = target.session?.id
+      if (typeof targetId !== 'string' || targetId === '') {
+        return { ok: false, message: 'the target session has no usable id' }
+      }
+      const result = await applyAllow(targetId, args.allow)
+      if (result.ok !== true) return { ok: false, message: result.message }
+      const on = resolveSelection(result.selected, distinctFields().map((field) => field.name))
+      return { ok: true, message: `Additional fields for "${session}": ${on.size === 0 ? 'off' : [...on].sort().join(', ')}.` }
+    },
   })
 
   return () => {
-    try { commandsFiber?.() } catch { /* the commands fiber may already be gone */ }
-    try { unregisterProjection.dispose?.() } catch { /* the handle may already be released */ }
+    try { unregisterTool?.() } catch { /* the tool layer may already be gone */ }
   }
 }
 

@@ -70,6 +70,27 @@ export function normalizeField(raw) {
   return { ok: true, field: { name, value, models, valueText } }
 }
 
+/** Pin token that enables every configured field, including future ones. */
+export const ALL_TOKEN = 'all'
+
+/**
+ * Resolve a raw pin into the effective set of enabled field names.
+ * undefined (no pin) means the default: everything off.
+ * @param {string[] | undefined} selection - the raw pin.
+ * @param {Iterable<string>} names - the configured field names.
+ * @returns {Set<string>} enabled field names.
+ */
+export function resolveSelection(selection, names) {
+  const out = new Set()
+  if (selection === undefined) return out
+  const known = new Set(names)
+  for (const name of selection) {
+    if (name === ALL_TOKEN) return known
+    if (known.has(name)) out.add(name)
+  }
+  return out
+}
+
 /**
  * Normalize the whole configured field list: valid entries kept in order.
  * Several entries MAY share one name — their values stack at merge time

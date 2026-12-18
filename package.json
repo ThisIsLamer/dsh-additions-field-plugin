@@ -1,6 +1,6 @@
 {
   "name": "dsh-additions-field",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "type": "module",
   "description": "Additional JSON fields for DeepSeek Harness LLM requests: managed on a Settings page, merged into outgoing chat/completions bodies by the Host, and toggled per chat from the model menu",
   "license": "MIT",
@@ -26,7 +26,7 @@
   "exports": {
     ".": "./index.js",
     "./fields.js": "./fields.js",
-    "./projection.js": "./projection.js",
+    "./store.js": "./store.js",
     "./client": "./client.js",
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg",
@@ -35,7 +35,7 @@
   "files": [
     "index.js",
     "fields.js",
-    "projection.js",
+    "store.js",
     "client.js",
     "cordis.patch.yml",
     "locale/*.json",

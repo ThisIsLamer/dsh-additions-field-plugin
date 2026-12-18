@@ -21,7 +21,7 @@ Some inference servers read extra top-level fields from the request body — for
 ## What you get
 
 - **Settings → Additional fields** (and the same page on the plugin's Plugins row): a normal editor for the field list — a name (the top-level JSON key), a JSON value, optional model targeting, optional endpoint URL substrings. Live validation warns about invalid JSON and reserved key names (`model`, `messages`, …) before you save. Several entries may share one name: their JSON objects stack (deep-merge) into a single request value.
-- **A per-chat toggle in the composer's model menu**: click the model name, and the row **Additional fields ▸** opens a checklist of every configured field. Fields are OFF by default — nothing is sent to any provider until you enable them for the chat. `/fields on` pins every field, including fields configured later. The selection is recorded through the `/fields` command into the session log, so it survives restarts, resume, and forks.
+- **A real-time per-chat toggle in the composer's model menu**: click the model name, and the row **Additional fields ▸** opens a checklist of every configured field. Fields are OFF by default — nothing is sent to any provider until you enable them for the chat. The selection lives in a Host-side store outside the session log: a toggle applies to the very next request, you can mix fields on and off between messages, nothing appears in the conversation, and the model's context is untouched — these keys only flip switches inside the model. Pins survive restarts (a small JSON file) and forks start from the default.
 - **A Host-side rewrite that stays out of the way**: only matching `POST …/chat/completions` (or `…/completions`) requests outside the harness origin are touched. Headers, authorization, and streaming responses are never modified; a field never overrides a key the body already owns; any failure leaves the request exactly as it was.
 
 ## Install
@@ -53,16 +53,9 @@ Fields are edited on the Settings page; the same values can be spelled by hand i
 
 ## Per-chat control
 
-Fields are OFF by default; the pin is what turns them on:
+Toggle fields in the composer's model menu (click the model name → **Additional fields ▸**): every configured field is a check row, plus All / Off macros. Changes are real time — enable a field now, turn it off a few messages later; the very next request uses the new set. The selection never touches the conversation or the model's context.
 
-```text
-/fields          → status
-/fields on       → every field, including fields configured later
-/fields off      → none (the default for new chats)
-/fields a,b      → exactly those fields
-```
-
-Unknown names are rejected and never destroy an existing pin. The model-menu checklist sends the same command, so the CLI and the UI stay in sync.
+In the **name** field goes the top-level JSON key (e.g. `vllm_xargs`); the **JSON value** is its content (e.g. `{"abliterate": 1}`) — together they ship `"vllm_xargs": {"abliterate": 1}`.
 
 ## Subagents
 
@@ -103,7 +96,7 @@ curl https://test-llm.example.com/v1/chat/completions \
 - Requests without a driving agent (background calls) stay at the default — fields off.
 - English and Russian UI; the command result text follows the harness UI locale.
 
-Architecture, the exact matching rules, and the package layout: [docs/DETAIL.md](docs/DETAIL.md). Tests: `node --test test/` (47 tests, no network and no harness required).
+Architecture, the exact matching rules, and the package layout: [docs/DETAIL.md](docs/DETAIL.md). Tests: `node --test test/` (50 tests, no network and no harness required).
 
 ## License
 

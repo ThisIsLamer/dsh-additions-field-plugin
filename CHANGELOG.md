@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.3.0
+
+- Real-time, context-free per-chat toggling: the selection moved from the
+  session log (the /fields command) to a Host-side store persisted in a
+  small JSON file. The composer's model-menu item reads and writes it over
+  the plugin's own API routes, so a toggle applies to the very next request,
+  nothing appears in the conversation, and the model's context is untouched.
+  The /fields command and the projection were removed.
+- The additional_fields tool writes the same store directly (no command
+  replay); "allow": null resets a teammate to the default.
+- Settings page: the name/value split is now spelled out (name = the
+  top-level JSON key, value = its JSON content).
+
 ## 1.2.0
 
 - Subagent support: the model can grant additional fields to the teammates

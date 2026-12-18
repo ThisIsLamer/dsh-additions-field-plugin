@@ -36,8 +36,6 @@ window.__ModuleLoader__.load({
     const PACKAGE_NAME = 'dsh-additions-field'
     /** Settings namespace of this plugin's row; also the section id. */
     const SETTINGS_NS = 'additions-field'
-    /** The projection key the host half publishes the per-chat view under. */
-    const PROJECTION_KEY = 'additionsFields'
     const ANCHOR_NAME = '--dsh-af-anchor'
 
     const dictionaries = {
@@ -48,7 +46,7 @@ window.__ModuleLoader__.load({
         fieldName: 'Field name',
         fieldValue: 'JSON value',
         fieldModels: 'Models (optional)',
-        valueHint: 'Shipped verbatim as the value under the field name, e.g. {"abliterate": 1}',
+        valueHint: 'The request body gets "name": value — e.g. name "vllm_xargs" with {"abliterate": 1} ships "vllm_xargs": {"abliterate": 1}',
         modelsHint: 'Comma-separated substrings matched against the model id; empty targets every model',
         stackingHint: 'Entries with the same name stack: their JSON objects deep-merge into one',
         addField: 'Add field',
@@ -81,7 +79,7 @@ window.__ModuleLoader__.load({
         fieldName: 'Имя поля',
         fieldValue: 'JSON-значение',
         fieldModels: 'Модели (необязательно)',
-        valueHint: 'Передаётся как есть под этим именем, например {"abliterate": 1}',
+        valueHint: 'В тело запроса уйдёт "имя": значение — например, имя "vllm_xargs" и {"abliterate": 1} дадут "vllm_xargs": {"abliterate": 1}',
         modelsHint: 'Подстроки через запятую для сравнения с id модели; пусто — все модели',
         stackingHint: 'Записи с одним именем стакаются: их JSON-объекты мержатся в один',
         addField: 'Добавить поле',
@@ -224,6 +222,31 @@ window.__ModuleLoader__.load({
 
     /** Comma-split helper for the models/endpoints text inputs. */
     const splitList = (text) => String(text ?? '').split(',').map((part) => part.trim()).filter((part) => part !== '')
+
+    /** The plugin's API routes on this page's own origin. */
+    const ROUTE_PREFIX = '/api/additions-field'
+    /** Read one chat's field state: { available, selected? }. */
+    const fetchState = async (sessionId) => {
+      const response = await fetch(`${ROUTE_PREFIX}/state?session=${encodeURIComponent(sessionId)}`, {
+        method: 'GET',
+        credentials: 'same-origin',
+      })
+      const body = await response.json().catch(() => undefined)
+      if (body?.ok !== true) throw new Error(body?.message ?? `HTTP ${response.status}`)
+      return body
+    }
+    /** Write one chat's pin: 'all' | [] | a name list; null resets to the default. */
+    const postSelection = async (sessionId, allow) => {
+      const response = await fetch(`${ROUTE_PREFIX}/set`, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ session: sessionId, allow }),
+      })
+      const body = await response.json().catch(() => undefined)
+      if (body?.ok !== true) throw new Error(body?.message ?? `HTTP ${response.status}`)
+      return body
+    }
 
     /**
      * The page's form view across its two owners. The Plugins row passes
@@ -457,11 +480,19 @@ window.__ModuleLoader__.load({
      * (All keeps the default: no pin at all).
      */
     function FieldsMenuCell(props) {
-      const view = props.useProjection(PROJECTION_KEY)
+      // The per-chat selection lives Host-side, outside the session log:
+      // the cell reads it over this plugin's API routes and writes pins the
+      // same way, so a toggle is live for the very next request and nothing
+      // appears in the conversation.
+      const [state, setState] = useState(undefined)
       const [open, setOpen] = useState(false)
       const [pending, setPending] = useState(false)
       const cellRef = useRef(null)
       const surfaceRef = useRef(null)
+      const refresh = useCallback(() => {
+        void fetchState(props.sessionId).then(setState, () => { /* keep the last good state */ })
+      }, [props.sessionId])
+      useEffect(() => { refresh() }, [refresh])
 
       // While the window is open: Escape closes it (contained), a
       // pointerdown outside both the window and the cell closes it. Every
@@ -487,12 +518,12 @@ window.__ModuleLoader__.load({
         }
       }, [open])
 
-      if (view === undefined || view === null || typeof view !== 'object') return null
-      const available = Array.isArray(view.available) ? view.available : []
+      if (state === undefined || state === null || typeof state !== 'object') return null
+      const available = Array.isArray(state.available) ? state.available : []
       if (available.length === 0) return null
       const t = props.t
       const disabled = pending || props.locked === true
-      const selected = Array.isArray(view.selected) ? view.selected : undefined
+      const selected = Array.isArray(state.selected) ? state.selected : undefined
       // Fields are OFF by default: only a pin turns them on, and the `all`
       // token (or a pin covering every name) means everything on.
       const isOn = (name) => selected !== undefined && (selected.includes('all') || selected.includes(name))
@@ -501,8 +532,9 @@ window.__ModuleLoader__.load({
 
       const run = (arg) => {
         setPending(true)
-        void Promise.resolve(props.apply(arg)).then((failure) => {
-          if (failure !== null && failure !== undefined) props.reportFailure(t('failed', { message: failure }))
+        const allow = arg === 'on' ? ['all'] : arg === 'off' ? [] : splitList(arg)
+        void postSelection(props.sessionId, allow).then((next) => {
+          setState(next)
         }, (error) => {
           props.reportFailure(t('failed', { message: error instanceof Error ? error.message : String(error) }))
         }).finally(() => { setPending(false) })
@@ -531,7 +563,7 @@ window.__ModuleLoader__.load({
         disabled,
         'aria-haspopup': 'menu',
         'aria-expanded': open,
-        onClick: () => { open ? setOpen(false) : setOpen(true) },
+        onClick: () => { if (open) { setOpen(false) } else { setOpen(true); refresh() } },
       },
         h('span', { className: 'dsh-af-cell-label' }, t('label')),
         h('span', { className: 'dsh-af-cell-value' }, summary),
@@ -581,28 +613,18 @@ window.__ModuleLoader__.load({
       inject: ['slots', 'locale'],
       apply(ctx) {
         ctx.effect(() => ctx.locale.register(NS, dictionaries), 'additions-field: dictionaries')
-        // The model-menu cell settles through the stock `/fields` command,
-        // so the durable pin, the projection fold, and the localized result
-        // text all reuse the host implementation.
-        ctx.inject(['remote', 'remote.commands', 'slots'], (scope) => {
-          scope.slots.inject('conversation.input.model.options', () => scope.slots.register({
+        // The model-menu cell: reads and writes the per-chat selection over
+        // this plugin's API routes (same-origin, the page's credentials) —
+        // real time for the next request, invisible to the conversation.
+        try {
+          ctx.slots.inject('conversation.input.model.options', () => ctx.slots.register({
             name: 'conversation.input.model.options',
             id: 'dsh-additions-field',
             locale: NS,
-            inject: (sessionId) => ({
-              /** Set the pin through the host `/fields` command: 'on', 'off', or a name list. */
-              apply: async (arg) => {
-                const line = arg === 'on' || arg === 'off' ? `/fields ${arg}` : `/fields ${String(arg)}`
-                const response = await scope.remote.commands.execute(sessionId, line, [])
-                if (!response.ok) return response.error.message
-                const execution = response.value
-                if (execution === undefined || execution === null) return 'the command did not execute'
-                if (execution.result?.kind === 'error') return execution.result.text
-                return null
-              },
-            }),
           }, FieldsMenuCell))
-        })
+        } catch (error) {
+          console.error('dsh-additions-field: model-menu registration failed', error)
+        }
         // The row's configuration page in Plugins, keyed `<package>#<row id>`
         // as this bundle's patch declares the row. The page owner supplies
         // the Host-backed form (values plus revision-fenced writes), so the
