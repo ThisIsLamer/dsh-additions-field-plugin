@@ -1,0 +1,158 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="980" height="700" viewBox="0 0 980 700" role="img" aria-label="dsh-additions-field interface example (test data)">
+  <defs>
+    <style>
+      .t{font-family:-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif}
+      .lbl{font-size:12px;fill:#1f2328;font-weight:600}
+      .val{font-size:12px;fill:#1f2328}
+      .hint{font-size:10.5px;fill:#6b7280}
+      .mono{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:11px;fill:#1f2328}
+      .menu{font-size:12.5px;fill:#1f2328}
+      .dim{font-size:10.5px;fill:#8a939e}
+    </style>
+  </defs>
+  <rect width="980" height="700" fill="#f6f8fa"/>
+
+  <!-- caption -->
+  <text class="t" x="24" y="34" font-size="15" font-weight="600" fill="#1f2328">dsh-additions-field — interface example (test data)</text>
+  <text class="t hint" x="24" y="52">Left: Settings → Additional fields. Right: the composer's model menu with the per-chat field toggles.</text>
+
+  <!-- ============ Panel A: Settings page ============ -->
+  <g>
+    <rect x="24" y="76" width="430" height="588" rx="10" fill="#ffffff" stroke="rgba(127,127,127,0.25)"/>
+    <text class="t" x="44" y="106" font-size="13.5" font-weight="600" fill="#1f2328">Additional fields</text>
+    <rect x="44" y="118" width="390" height="2" rx="1" fill="rgba(127,127,127,0.18)"/>
+
+    <text class="t hint" x="44" y="140">Extra top-level JSON fields the Host adds to outgoing LLM request bodies.</text>
+    <text class="t hint" x="44" y="156">Toggle them per chat from the model menu in the composer.</text>
+
+    <!-- field card 1 -->
+    <g>
+      <rect x="44" y="172" width="390" height="150" rx="8" fill="#ffffff" stroke="rgba(127,127,127,0.25)"/>
+      <rect x="56" y="186" width="290" height="30" rx="6" fill="#ffffff" stroke="rgba(31,35,40,0.22)"/>
+      <text class="t mono" x="66" y="205">vllm_xargs</text>
+      <rect x="356" y="186" width="30" height="30" rx="6" fill="#ffffff" stroke="rgba(31,35,40,0.22)"/>
+      <g stroke="#57606a" stroke-width="1.4" fill="none" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M362 193.5h18M366.5 193.5v-1.8a.8.8 0 0 1 .8-.8h5.4a.8.8 0 0 1 .8.8v1.8M369.5 196.5v8M374.5 196.5v8"/>
+        <path d="M364 193.5l.7 9.3a1 1 0 0 0 1 .9h9.6a1 1 0 0 0 1-.9l.7-9.3"/>
+      </g>
+      <rect x="56" y="226" width="330" height="44" rx="6" fill="#fbfcfd" stroke="rgba(31,35,40,0.22)"/>
+      <text class="t mono" x="66" y="244">{</text>
+      <text class="t mono" x="78" y="244">"test_mode": 1</text>
+      <text class="t mono" x="66" y="260">}</text>
+      <rect x="56" y="280" width="330" height="30" rx="6" fill="#ffffff" stroke="rgba(31,35,40,0.22)"/>
+      <text class="t val" x="66" y="299">test-flash</text>
+      <text class="t hint" x="56" y="326">Comma-separated substrings matched against the model id; empty targets every model</text>
+    </g>
+
+    <!-- field card 2 -->
+    <g>
+      <rect x="44" y="340" width="390" height="118" rx="8" fill="#ffffff" stroke="rgba(127,127,127,0.25)"/>
+      <rect x="56" y="354" width="290" height="30" rx="6" fill="#ffffff" stroke="rgba(31,35,40,0.22)"/>
+      <text class="t mono" x="66" y="373">vendor_beta</text>
+      <rect x="356" y="354" width="30" height="30" rx="6" fill="#ffffff" stroke="rgba(31,35,40,0.22)"/>
+      <g stroke="#57606a" stroke-width="1.4" fill="none" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M362 361.5h18M366.5 361.5v-1.8a.8.8 0 0 1 .8-.8h5.4a.8.8 0 0 1 .8.8v1.8M369.5 364.5v8M374.5 364.5v8"/>
+        <path d="M364 361.5l.7 9.3a1 1 0 0 0 1 .9h9.6a1 1 0 0 0 1-.9l.7-9.3"/>
+      </g>
+      <rect x="56" y="394" width="330" height="30" rx="6" fill="#fbfcfd" stroke="rgba(31,35,40,0.22)"/>
+      <text class="t mono" x="66" y="413">true</text>
+      <rect x="56" y="424" width="330" height="0" rx="6" fill="none"/>
+      <text class="t hint" x="56" y="452">every model (the models field is left empty)</text>
+    </g>
+
+    <!-- add button -->
+    <g>
+      <rect x="44" y="472" width="110" height="30" rx="6" fill="none" stroke="rgba(127,127,127,0.35)" stroke-dasharray="4 3"/>
+      <g stroke="#57606a" stroke-width="1.5" fill="none" stroke-linecap="round">
+        <path d="M58 487h10M63 482v10"/>
+      </g>
+      <text class="t val" x="74" y="491" fill="#57606a">Add field</text>
+    </g>
+
+    <!-- endpoints -->
+    <g>
+      <text class="t lbl" x="44" y="532">Endpoints (optional)</text>
+      <rect x="44" y="540" width="390" height="30" rx="6" fill="#ffffff" stroke="rgba(31,35,40,0.22)"/>
+      <text class="t val" x="54" y="559">test-llm.example.com</text>
+      <text class="t hint" x="44" y="586">Comma-separated URL substrings narrowing the rewrite; empty matches any completions endpoint</text>
+    </g>
+
+    <!-- save -->
+    <rect x="44" y="606" width="74" height="30" rx="6" fill="#1f6feb"/>
+    <text class="t" x="60" y="625" font-size="12.5" fill="#ffffff">Save</text>
+  </g>
+
+  <!-- ============ Panel B: model menu ============ -->
+  <g>
+    <!-- composer context -->
+    <rect x="500" y="76" width="456" height="588" rx="10" fill="#ffffff" stroke="rgba(127,127,127,0.25)"/>
+    <text class="t hint" x="520" y="100">Composer → click the model name</text>
+
+    <!-- the model menu -->
+    <g>
+      <rect x="520" y="112" width="230" height="196" rx="10" fill="#ffffff" stroke="rgba(127,127,127,0.28)"/>
+      <g stroke="rgba(127,127,127,0.28)" stroke-width="1">
+        <line x1="528" y1="160" x2="742" y2="160"/>
+        <line x1="528" y1="212" x2="742" y2="212"/>
+      </g>
+      <text class="t menu" x="532" y="134" font-weight="600">Model</text>
+      <text class="t menu" x="636" y="134" fill="#57606a">test-flash</text>
+      <path d="M708 127l4 4 4-4" fill="none" stroke="#8a939e" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+      <text class="t menu" x="532" y="186" font-weight="600">Reasoning</text>
+      <text class="t menu" x="636" y="186" fill="#57606a">auto</text>
+      <path d="M708 179l4 4 4-4" fill="none" stroke="#8a939e" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+      <text class="t menu" x="532" y="238">MCP tools</text>
+      <text class="t menu" x="636" y="238" fill="#57606a">all</text>
+      <path d="M708 231l4 4 4-4" fill="none" stroke="#8a939e" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+      <rect x="524" y="250" width="222" height="34" rx="7" fill="rgba(31,111,235,0.10)"/>
+      <text class="t menu" x="532" y="271" fill="#1f6feb">Additional fields</text>
+      <text class="t menu" x="636" y="271" fill="#57606a">all</text>
+      <path d="M708 263l4 4 4-4" fill="none" stroke="#1f6feb" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+      <text class="t menu" x="532" y="302">Agent Teams</text>
+      <text class="t menu" x="636" y="302" fill="#57606a">off</text>
+    </g>
+
+    <!-- the anchored field window -->
+    <g>
+      <rect x="676" y="300" width="258" height="268" rx="10" fill="#ffffff" stroke="rgba(127,127,127,0.28)"/>
+      <g stroke="rgba(127,127,127,0.28)" stroke-width="1">
+        <line x1="684" y1="396" x2="926" y2="396"/>
+        <line x1="684" y1="424" x2="926" y2="424"/>
+      </g>
+      <!-- All row (checked) -->
+      <rect x="688" y="314" width="18" height="18" rx="4" fill="none" stroke="rgba(31,35,40,0.35)"/>
+      <g stroke="#1f2328" stroke-width="1.7" fill="none" stroke-linecap="round" stroke-linejoin="round">
+        <path d="m692 324 2.8 2.8 5.8-5.8"/>
+      </g>
+      <text class="t menu" x="714" y="328">All</text>
+      <text class="t dim" x="714" y="344">Default: every configured field</text>
+      <!-- Off row -->
+      <rect x="688" y="360" width="18" height="18" rx="4" fill="none" stroke="rgba(31,35,40,0.35)"/>
+      <text class="t menu" x="714" y="374">Off</text>
+      <!-- heading -->
+      <text class="t dim" x="692" y="414" font-weight="600" letter-spacing="0.4">FIELDS</text>
+      <!-- field row 1: checked -->
+      <g>
+        <rect x="684" y="432" width="242" height="42" rx="7" fill="rgba(127,127,127,0.08)"/>
+        <text class="t menu" x="714" y="450">vllm_xargs</text>
+        <text class="t dim" x="714" y="466">models: test-flash</text>
+        <rect x="892" y="442" width="18" height="18" rx="4" fill="none" stroke="rgba(31,35,40,0.35)"/>
+        <g stroke="#1f2328" stroke-width="1.7" fill="none" stroke-linecap="round" stroke-linejoin="round">
+          <path d="m896 452 2.6 2.6 5.6-5.6"/>
+        </g>
+      </g>
+      <!-- field row 2: unchecked -->
+      <g>
+        <rect x="684" y="480" width="242" height="42" rx="7" fill="none"/>
+        <text class="t menu" x="714" y="498">vendor_beta</text>
+        <text class="t dim" x="714" y="514">every model</text>
+        <rect x="892" y="490" width="18" height="18" rx="4" fill="none" stroke="rgba(31,35,40,0.35)"/>
+      </g>
+    </g>
+
+    <!-- request preview note -->
+    <text class="t hint" x="520" y="600">Host then sends: POST https://test-llm.example.com/v1/chat/completions</text>
+    <text class="t mono" x="520" y="618">{ "model": "test-flash", "messages": [...],</text>
+    <text class="t mono" x="536" y="634">"vllm_xargs": { "test_mode": 1 }, "vendor_beta": true }</text>
+  </g>
+</svg>

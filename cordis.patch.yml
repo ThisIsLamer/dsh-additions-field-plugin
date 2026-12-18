@@ -1,0 +1,22 @@
+# dsh-additions-field bundle: additional JSON fields for LLM requests.
+#
+# One Host row (the fetch tap, the /fields command, the per-chat projection)
+# and one Client row (the Settings page and the model-menu item). Both rows
+# resolve from this package: `.` for the Host and `./client` for the web
+# platform, per the `dsh` manifest section.
+#
+# Fields are normally managed on the plugin's Settings page (Settings →
+# Additional fields) or its Plugins row page; the config below is the same
+# storage, spelled by hand.
+#
+# fields:
+#   - name: vllm_xargs            # top-level JSON key in the request body
+#     value: '{"abliterate": 1}'  # JSON value shipped verbatim
+#     models: [deepseek-v4.1]     # optional substrings; empty = every model
+# endpoints: []                   # optional URL substrings; empty = any
+#                                 # */chat/completions endpoint that is not
+#                                 # the harness origin
+- insert:
+    - id: additions-field
+      name: 'dsh-additions-field'
+      config: {}

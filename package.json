@@ -1,0 +1,73 @@
+{
+  "name": "dsh-additions-field",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Additional JSON fields for DeepSeek Harness LLM requests: managed on a Settings page, merged into outgoing chat/completions bodies by the Host, and toggled per chat from the model menu",
+  "license": "MIT",
+  "author": "ThisIsLamer",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ThisIsLamer/dsh-additions-field-plugin.git"
+  },
+  "homepage": "https://github.com/ThisIsLamer/dsh-additions-field-plugin#readme",
+  "bugs": {
+    "url": "https://github.com/ThisIsLamer/dsh-additions-field-plugin/issues"
+  },
+  "keywords": [
+    "dsh",
+    "deepseek-harness",
+    "dsh-plugin",
+    "plugin",
+    "llm",
+    "request-fields",
+    "extra-body",
+    "vllm"
+  ],
+  "exports": {
+    ".": "./index.js",
+    "./fields.js": "./fields.js",
+    "./projection.js": "./projection.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "fields.js",
+    "projection.js",
+    "client.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg",
+    "docs",
+    "README.md",
+    "README.ru.md",
+    "LICENSE",
+    "CHANGELOG.md"
+  ],
+  "engines": {
+    "dsh": "*"
+  },
+  "dependencies": {
+    "@deepseek-ai/schemastery": "3.19.0",
+    "zod": "4.6.7"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-api-session-controller",
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-model-selection"
+      ]
+    }
+  },
+  "scripts": {
+    "test": "node --test test/"
+  }
+}
