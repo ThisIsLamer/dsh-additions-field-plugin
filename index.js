@@ -32,7 +32,7 @@ import { normalizeEndpoints, normalizeFields, isCompletionsUrl, mergeFieldsIntoB
 import { COMMAND_NAME, PROJECTION_KEY, ALL_TOKEN, parseCommandInput, resolveSelection, createAdditionsFieldProjection } from './projection.js'
 
 /** Services this plugin requires; without them it stays inactive. */
-export const inject = ['sessionProjections', 'agents']
+export const inject = ['sessionProjections', 'agents', 'subagents', 'systemPrompt']
 
 /** Plugin configuration. Volatile: the Settings page edits reach the running
  * fiber through `loader/volatile-update` without a remount, so the next
@@ -137,18 +137,54 @@ export async function apply(ctx, config = {}) {
     }
   }
 
+  /** The root agent of one agent's tree, or the agent itself when the
+   * subagents service is unavailable or the scope is foreign. */
+  const rootOfAgent = (agent) => {
+    try {
+      return typeof ctx.subagents?.rootOf === 'function' ? ctx.subagents.rootOf(agent) : agent
+    } catch {
+      return agent
+    }
+  }
+
+  /** Distinct configured field names with unioned model patterns. */
+  const distinctFields = () => {
+    const byName = new Map()
+    for (const field of fieldsState().fields) {
+      const entry = byName.get(field.name)
+      if (entry === undefined) byName.set(field.name, { name: field.name, models: [...field.models] })
+      else for (const pattern of field.models) if (!entry.models.includes(pattern)) entry.models.push(pattern)
+    }
+    return [...byName.values()]
+  }
+
+  /**
+   * A prompt section telling every agent which additional request fields
+   * exist and how to grant them to a subagent: the model learns both the
+   * capability and the exact names it may pass. The text is re-evaluated on
+   * every assembly, so Settings-page edits reach the next prompt without a
+   * re-registration.
+   */
+  ctx.systemPrompt.section({
+    name: 'additions-field',
+    order: 95,
+    text: () => {
+      const fields = distinctFields()
+      if (fields.length === 0) return 'Additional LLM request fields: none are configured.'
+      const lines = fields.map((field) =>
+        `- ${field.name}${field.models.length > 0 ? ` (models: ${field.models.join(', ')})` : ' (every model)'}`)
+      return [
+        'Additional LLM request fields the Host can add to outgoing LLM request bodies:',
+        ...lines,
+        'Fields are OFF by default. When a subagent needs them, call the additional_fields tool with the teammate name and allow: ["all"] or a list of these names; [] disables. Each teammate keeps its own durable choice; the lead chat\'s own fields are user-controlled (the "Additional fields" rows in the model menu).',
+      ].join('\n')
+    },
+  })
+
   const unregisterProjection = await ctx.sessionProjections.register(createAdditionsFieldProjection({
     // Distinct field names with unioned model patterns: several entries may
     // share a name (their values stack), and the menu toggles the name.
-    fields: () => {
-      const byName = new Map()
-      for (const field of fieldsState().fields) {
-        const entry = byName.get(field.name)
-        if (entry === undefined) byName.set(field.name, { name: field.name, models: [...field.models] })
-        else for (const pattern of field.models) if (!entry.models.includes(pattern)) entry.models.push(pattern)
-      }
-      return [...byName.values()]
-    },
+    fields: distinctFields,
   }))
   projectionHandle = unregisterProjection
   ctx.effect(() => () => {
@@ -306,7 +342,111 @@ export async function apply(ctx, config = {}) {
         return { kind: 'success', text: text.changed(effectiveLine()) }
       },
     })
-    return () => unregisterCommand()
+
+    // Lead tool: the model grants additional request fields to a subagent.
+    // Writes reuse the stock `/fields` command against the TARGET agent, so
+    // the durable pin, the projection fold, and the localized result text
+    // all reuse the host implementation; reads are pure getters that record
+    // nothing in the target's log. Only the lead may write; a teammate may
+    // read its own status. The lead's OWN chat stays user-controlled (the
+    // model menu or /fields), mirroring the MCP availability tool.
+    const unregisterTool = commandCtx.tools.register({
+      name: 'additional_fields',
+      description: 'Read or set the additional LLM request-body fields for teammate (subagent) sessions. Only the lead (root) session may set values or read other sessions; a teammate may call this only for itself, without "allow", to read its own status — and must ask the lead to change it. "allow" is the replacement list of configured field names, or ["all"] for every configured field, or [] to disable. Fields are off by default; each teammate keeps its own durable choice that overrides the inherited lead value, and a set choice survives restarts and session resume.',
+      parameters: {
+        type: 'object',
+        properties: {
+          session: { type: 'string', description: 'Teammate name or session id (a teammate must pass its own; the lead may pass any member of its tree except itself).' },
+          allow: { type: 'array', items: { type: 'string' }, maxItems: 33, description: 'Replacement list of configured field names, or ["all"] for every field ([] disables). Omit to read the current status. Lead only.' },
+        },
+        required: ['session'],
+      },
+      output: {
+        schema: {
+          type: 'object',
+          properties: {
+            ok: { type: 'boolean' },
+            message: { type: 'string' },
+          },
+          required: ['ok', 'message'],
+          additionalProperties: false,
+        },
+        render: (args, value) => [{ type: 'text', text: String(value?.message ?? '') }],
+      },
+      execute: async (args, exec) => {
+        const caller = exec.agent
+        const callerRoot = rootOfAgent(caller)
+        const callerIsLead = callerRoot === caller
+        const session = typeof args?.session === 'string' ? args.session.trim() : ''
+        const allow = args?.allow
+        const allowValid = allow === undefined
+          || (Array.isArray(allow) && allow.length <= 33 && allow.every((token) => typeof token === 'string' && token.trim() !== ''))
+        if (session === '' || !allowValid) {
+          return { ok: false, message: 'invalid arguments: "session" must be a non-empty teammate name or session id, and "allow", when present, must be an array of up to 33 non-empty field names (or the literal "all")' }
+        }
+        let target = ctx.agents.get(session)
+        if (target === undefined) {
+          try {
+            const id = await ctx.subagents.resolveName(caller, session, exec.signal)
+            target = id === undefined ? undefined : ctx.agents.get(id)
+          } catch {
+            target = undefined
+          }
+        }
+        if (target === undefined) {
+          return { ok: false, message: `no live teammate session "${session}" in this tree` }
+        }
+        if (rootOfAgent(target) !== callerRoot) {
+          return { ok: false, message: `session "${session}" is not a member of this tree` }
+        }
+        const listingOf = (agent, label) => {
+          const fields = distinctFields()
+          const on = resolveSelection(stateOf(agent.session)?.selection, fields.map((field) => field.name))
+          const lines = fields.map((field) => {
+            const targeted = field.models.length > 0 ? ` (models: ${field.models.join(', ')})` : ' (every model)'
+            return `- ${field.name}${targeted}: ${on.has(field.name) ? 'on' : 'off'}`
+          })
+          return `Additional request fields for "${label}":\n${lines.join('\n')}\nSet with allow: ["all"] or a list of names; [] disables.`
+        }
+        if (!callerIsLead) {
+          if (target !== caller) {
+            return { ok: false, message: 'only the lead may read or manage other sessions\' additional fields' }
+          }
+          if (allow !== undefined) {
+            return { ok: false, message: 'only the lead can change additional fields.\nTo change them for this session, ask the lead.' }
+          }
+          return { ok: true, message: listingOf(caller, session) }
+        }
+        if (target === caller) {
+          return { ok: false, message: 'additional fields are user-controlled for this chat. If you need to change them, ask the user (the "Additional fields" rows in the model menu or the "/fields" command); this tool only manages teammates.' }
+        }
+        if (allow === undefined) {
+          return { ok: true, message: listingOf(target, session) }
+        }
+        const tokens = [...new Set(allow.map((token) => token.trim()))].sort()
+        const known = new Set(fieldsState().fields.map((field) => field.name))
+        known.add(ALL_TOKEN)
+        const unknown = tokens.filter((token) => !known.has(token))
+        if (unknown.length > 0) {
+          return { ok: false, message: `unknown field: ${unknown.join(', ')}; known: ${[...known].sort().join(', ')}` }
+        }
+        const line = tokens.length === 0
+          ? '/fields off'
+          : tokens.length === 1 && tokens[0] === ALL_TOKEN ? '/fields on' : `/fields ${tokens.join(',')}`
+        const execution = await commandCtx.commands.execute(target, line, [], exec.signal)
+        if (execution === undefined || execution === null) {
+          return { ok: false, message: 'the /fields command did not execute' }
+        }
+        return execution.result?.kind === 'error'
+          ? { ok: false, message: execution.result.text }
+          : { ok: true, message: execution.result.text }
+      },
+    })
+
+    return () => {
+      unregisterCommand()
+      unregisterTool()
+    }
   })
 
   return () => {

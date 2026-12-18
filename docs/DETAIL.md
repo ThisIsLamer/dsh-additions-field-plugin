@@ -40,6 +40,20 @@ Settings page ──→ Config (fields, endpoints) ─────────�
                               fetch tap: POST */chat/completions → merge → provider
 ```
 
+## Lead tool
+
+`additional_fields` is the model-facing half of the per-chat selection
+(registered on the commands fiber's tool layer, mirroring the MCP
+availability tool). Writes resolve the target by teammate name or session
+id (`agents.get` / `subagents.resolveName`), verify it belongs to the
+caller's tree, and replay the stock `/fields` command against the TARGET
+agent — so the durable pin, the projection fold, and the localized result
+text are the command's own. Only the lead (root) may write or read other
+sessions; a teammate may read its own status and is told to ask the lead;
+the lead's own chat is user-controlled. A system-prompt section
+(`additions-field`, live text) lists the configured fields and explains the
+grant, so the model knows both the capability and the exact names.
+
 ## Field grammar
 
 | Property | Meaning |

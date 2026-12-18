@@ -64,6 +64,19 @@ Fields are OFF by default; the pin is what turns them on:
 
 Unknown names are rejected and never destroy an existing pin. The model-menu checklist sends the same command, so the CLI and the UI stay in sync.
 
+## Subagents
+
+The model can grant fields to the subagents it spawns. A system-prompt section lists the configured fields (kept current with the Settings page), and the `additional_fields` tool writes a teammate's pin:
+
+```jsonc
+// the lead calls the tool after spawning a teammate
+{ "session": "agent-1", "allow": ["vllm_xargs"] }   // or ["all"], or [] to disable
+```
+
+- Only the lead may write; a teammate may read its own status and asks the lead for changes.
+- The lead chat's own fields stay user-controlled (the model menu or `/fields`).
+- The pin is the same durable session-log record the model menu writes: it survives restarts and resume, and a teammate's own choice overrides the inherited lead value.
+
 ## What the resulting request looks like
 
 With `vllm_xargs` enabled for the chat, the Host sends your provider its normal request plus the field — nothing else changes (headers and authorization are untouched):

@@ -4,27 +4,62 @@ import { apply, sanitizeConfigWrite } from '../index.js'
 
 /**
  * A minimal harness context: enough of cordis for apply() to mount the
- * projection, the fetch tap, and the commands fiber without a real Host.
+ * projection, the fetch tap, the prompt section, and the commands fiber
+ * (command + lead tool) without a real Host.
  */
-function makeHarness({ selection } = {}) {
+function makeHarness({ selection, childSelection, initiator } = {}) {
   const effects = []
+  const lead = { session: { id: 'lead' } }
+  const child = { session: { id: 'child' } }
+  const stranger = { session: { id: 'stranger' } }
+  const agents = new Map([['lead', lead], ['child', child], ['stranger', stranger]])
   let commandDefinition = undefined
+  let toolDefinition = undefined
+  let promptSection = undefined
+  const commandExecutions = []
   const ctx = {
     logger: { info() {}, warn() {} },
     effect(fn) { effects.push(fn); return () => {} },
     inject(names, callback) {
       if (names.includes('commands')) {
-        callback({ commands: { register: (definition) => { commandDefinition = definition; return () => {} } } })
+        callback({
+          commands: {
+            register: (definition) => { commandDefinition = definition; return () => {} },
+            execute: async (agent, line) => {
+              commandExecutions.push({ agent, line })
+              return { result: { kind: 'success', text: `ran: ${line}` } }
+            },
+          },
+          tools: { register: (definition) => { toolDefinition = definition; return () => {} } },
+        })
       }
       return () => {}
     },
     get: () => undefined,
     sessionProjections: {
-      register: async () => ({ stateOf: () => (selection === undefined ? undefined : { selection }) }),
+      register: async () => ({
+        stateOf: (session) => {
+          const pin = session?.id === 'child' ? childSelection : selection
+          return pin === undefined ? undefined : { selection: pin }
+        },
+      }),
     },
-    agents: { currentInitiator: () => ({ session: { id: 's1' } }) },
+    agents: { currentInitiator: () => (initiator === 'child' ? child : lead), get: (id) => agents.get(id), list: () => [lead, child] },
+    subagents: {
+      rootOf: (agent) => (agent === child ? lead : agent),
+      resolveName: async (caller, name) => (agents.has(name) ? name : undefined),
+    },
+    systemPrompt: { section: (section) => { promptSection = section; return () => {} } },
   }
-  return { ctx, effects, command: () => commandDefinition, dispose: () => { for (const effect of effects) effect() } }
+  return {
+    ctx, effects,
+    lead, child, stranger,
+    command: () => commandDefinition,
+    tool: () => toolDefinition,
+    section: () => promptSection,
+    commandExecutions,
+    dispose: () => { for (const effect of effects) effect() },
+  }
 }
 
 const CONFIG = {
@@ -278,4 +313,133 @@ test('sanitizeConfigWrite keeps only strict-shaped payloads', () => {
   })
   assert.equal(sanitizeConfigWrite({ fields: 'nope' }), undefined)
   assert.deepEqual(sanitizeConfigWrite({}), { fields: [], endpoints: [] })
+})
+
+test('the prompt section tells the model which fields exist and how to grant them', async () => {
+  const handle = await mounted()
+  try {
+    const section = handle.section()
+    assert.equal(section.name, 'additions-field')
+    const text = section.text()
+    assert.match(text, /vllm_xargs \(models: deepseek\)/)
+    assert.match(text, /vendor_beta \(every model\)/)
+    assert.match(text, /additional_fields tool/)
+    // the text follows configuration live
+    const emptied = await mounted({ config: { fields: [], endpoints: [] } })
+    try {
+      assert.match(emptied.section().text(), /none are configured/)
+    } finally {
+      emptied.restore()
+    }
+  } finally {
+    handle.restore()
+  }
+})
+
+test('the lead tool writes a field pin into the teammate session', async () => {
+  const handle = await mounted()
+  try {
+    const tool = handle.tool()
+    assert.equal(tool.name, 'additional_fields')
+    const result = await tool.execute({ session: 'child', allow: ['vllm_xargs'] }, { agent: handle.lead })
+    assert.equal(result.ok, true)
+    assert.equal(handle.commandExecutions.length, 1)
+    assert.equal(handle.commandExecutions[0].agent, handle.child)
+    assert.equal(handle.commandExecutions[0].line, '/fields vllm_xargs')
+  } finally {
+    handle.restore()
+  }
+})
+
+test('the lead tool maps ["all"] to /fields on and [] to /fields off', async () => {
+  const handle = await mounted()
+  try {
+    const tool = handle.tool()
+    await tool.execute({ session: 'child', allow: ['all'] }, { agent: handle.lead })
+    await tool.execute({ session: 'child', allow: [] }, { agent: handle.lead })
+    assert.deepEqual(handle.commandExecutions.map((call) => call.line), ['/fields on', '/fields off'])
+  } finally {
+    handle.restore()
+  }
+})
+
+test('the lead tool rejects unknown fields and lists the known ones', async () => {
+  const handle = await mounted()
+  try {
+    const tool = handle.tool()
+    const result = await tool.execute({ session: 'child', allow: ['typo'] }, { agent: handle.lead })
+    assert.equal(result.ok, false)
+    assert.match(result.message, /unknown field: typo/)
+    assert.match(result.message, /known: all, vendor_beta, vllm_xargs/)
+    assert.equal(handle.commandExecutions.length, 0)
+  } finally {
+    handle.restore()
+  }
+})
+
+test('the lead tool reads a teammate status without recording anything', async () => {
+  const handle = await mounted({ childSelection: ['vendor_beta'] })
+  try {
+    const tool = handle.tool()
+    const result = await tool.execute({ session: 'child' }, { agent: handle.lead })
+    assert.equal(result.ok, true)
+    assert.match(result.message, /vendor_beta \(every model\): on/)
+    assert.match(result.message, /vllm_xargs \(models: deepseek\): off/)
+    assert.equal(handle.commandExecutions.length, 0)
+  } finally {
+    handle.restore()
+  }
+})
+
+test('a teammate may only read its own status and must ask the lead to change it', async () => {
+  const handle = await mounted()
+  try {
+    const tool = handle.tool()
+    const read = await tool.execute({ session: 'child' }, { agent: handle.child })
+    assert.equal(read.ok, true)
+    assert.match(read.message, /Additional request fields for "child"/)
+    const write = await tool.execute({ session: 'child', allow: ['vllm_xargs'] }, { agent: handle.child })
+    assert.equal(write.ok, false)
+    assert.match(write.message, /only the lead can change/)
+    const foreign = await tool.execute({ session: 'lead' }, { agent: handle.child })
+    assert.equal(foreign.ok, false)
+    assert.match(foreign.message, /only the lead/)
+    assert.equal(handle.commandExecutions.length, 0)
+  } finally {
+    handle.restore()
+  }
+})
+
+test('the lead tool refuses its own chat and sessions outside its tree', async () => {
+  const handle = await mounted()
+  try {
+    const tool = handle.tool()
+    const own = await tool.execute({ session: 'lead', allow: ['vllm_xargs'] }, { agent: handle.lead })
+    assert.equal(own.ok, false)
+    assert.match(own.message, /user-controlled/)
+    const outside = await tool.execute({ session: 'stranger', allow: ['vllm_xargs'] }, { agent: handle.lead })
+    assert.equal(outside.ok, false)
+    assert.match(outside.message, /not a member of this tree/)
+    const missing = await tool.execute({ session: 'ghost', allow: ['vllm_xargs'] }, { agent: handle.lead })
+    assert.equal(missing.ok, false)
+    assert.match(missing.message, /no live teammate session "ghost"/)
+    assert.equal(handle.commandExecutions.length, 0)
+  } finally {
+    handle.restore()
+  }
+})
+
+test('a teammate with its own pin stops inheriting the lead value', async () => {
+    const handle = await mounted({ childSelection: ['all'], initiator: 'child' })
+  try {
+    await globalThis.fetch(completionsUrl, {
+      method: 'POST',
+      body: JSON.stringify({ model: 'deepseek-v4.1-flash', messages: [] }),
+    })
+    const body = bodyOf(handle.calls[0])
+    assert.deepEqual(body.vllm_xargs, { abliterate: 1 })
+    assert.equal(body.vendor_beta, true)
+  } finally {
+    handle.restore()
+  }
 })

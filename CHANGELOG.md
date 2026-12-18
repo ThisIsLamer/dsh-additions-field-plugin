@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.2.0
+
+- Subagent support: the model can grant additional fields to the teammates
+  it spawns. A system-prompt section lists the configured fields (live), and
+  the `additional_fields` tool writes a teammate's pin through the stock
+  `/fields` command — lead-only writes, teammate self-reads, the lead chat's
+  own fields stay user-controlled. A teammate's own pin overrides the
+  inherited lead value, as before.
+
 ## 1.1.0
 
 - Fields are now OFF by default: nothing is sent to any provider until the
